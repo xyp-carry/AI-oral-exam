@@ -18,7 +18,7 @@ class SearchToolInput(BaseModel):
 
 SearchDescription = (
     "查询当前用户 source 范围内的资料。query 为空字符串时返回全部资料，不使用 hybrid 检索；"
-    "query 非空时使用 hybrid 检索。返回结果包含每个文本块的 token 估算和分批元数据。"
+    "query 非空时使用 hybrid 检索。返回结果包含每个文本块的字符数和分批元数据。"
 )
 
 
@@ -108,7 +108,7 @@ class SearchTool(BaseTool):
         course_id: str,
         exam_id: str | None = None,
         batch_index: int = 0,
-        target_tokens: int = 6000,
+        target_chars: int = 12000,
     ) -> str:
         embedding_settings = None
         if str(query or "").strip():
@@ -125,7 +125,7 @@ class SearchTool(BaseTool):
                 course_id,
                 exam_id,
                 batch_index,
-                target_tokens,
+                target_chars,
                 embedding_settings,
             )
 
@@ -136,24 +136,24 @@ class SearchTool(BaseTool):
         course_id: str,
         exam_id: str | None = None,
         batch_index: int = 0,
-        target_tokens: int = 6000,
+        target_chars: int = 12000,
         embedding_settings: dict | None = None,
     ) -> str:
         query = query or ""
         batch_index = max(0, int(batch_index or 0))
-        target_tokens = min(12000, max(2000, int(target_tokens or 6000)))
-        max_block_tokens = max(1000, target_tokens)
+        target_chars = min(24000, max(2000, int(target_chars or 12000)))
+        max_block_chars = max(1000, target_chars)
 
         if not query.strip():
             results = self._search_documents_sequential(source, course_id, exam_id)
-            blocks = self._build_text_blocks(results.get("hits", []), max_block_tokens)
+            blocks = self._build_text_blocks(results.get("hits", []), max_block_chars)
             return self._build_search_response(
                 query=query,
                 mode="sequential",
                 order_by="chunk_order:asc",
                 blocks=blocks,
                 batch_index=batch_index,
-                target_tokens=target_tokens,
+                target_chars=target_chars,
                 empty_instruction="No indexed chunks were found for this source. The caller should upload/insert the document before reading it.",
                 next_instruction=(
                     "If has_more is true, call search again with the same empty query and next_batch_index "
@@ -162,14 +162,14 @@ class SearchTool(BaseTool):
             )
 
         results = self._search_documents_hybrid(query, source, course_id, exam_id, embedding_settings)
-        blocks = self._build_text_blocks(results.get("hits", []), max_block_tokens)
+        blocks = self._build_text_blocks(results.get("hits", []), max_block_chars)
         return self._build_search_response(
             query=query,
             mode="hybrid",
             order_by="relevance",
             blocks=blocks,
             batch_index=batch_index,
-            target_tokens=target_tokens,
+            target_chars=target_chars,
             empty_instruction="No relevant indexed chunks were found for this query.",
             next_instruction=(
                 "If has_more is true, call search again with the same query and next_batch_index "
@@ -184,11 +184,11 @@ class SearchTool(BaseTool):
         order_by: str,
         blocks: list,
         batch_index: int,
-        target_tokens: int,
+        target_chars: int,
         empty_instruction: str,
         next_instruction: str,
     ) -> str:
-        batches = self._build_batches(blocks, target_tokens)
+        batches = self._build_batches(blocks, target_chars)
 
         if not batches:
             return json.dumps(
@@ -201,8 +201,8 @@ class SearchTool(BaseTool):
                     "has_more": False,
                     "next_batch_index": None,
                     "total_blocks": 0,
-                    "total_tokens": 0,
-                    "batch_tokens": 0,
+                    "total_chars": 0,
+                    "batch_chars": 0,
                     "first_chunk_order": None,
                     "last_chunk_order": None,
                     "returned_chunk_orders": [],
@@ -237,8 +237,8 @@ class SearchTool(BaseTool):
                 "has_more": has_more,
                 "next_batch_index": batch_index + 1 if has_more else None,
                 "total_blocks": len(blocks),
-                "total_tokens": sum(block["token_count"] for block in blocks),
-                "batch_tokens": sum(block["token_count"] for block in batch),
+                "total_chars": sum(block["char_count"] for block in blocks),
+                "batch_chars": sum(block["char_count"] for block in batch),
                 "first_chunk_order": first_chunk_order,
                 "last_chunk_order": last_chunk_order,
                 "returned_chunk_orders": returned_chunk_orders,
@@ -349,18 +349,7 @@ class SearchTool(BaseTool):
         ranked.sort(key=lambda item: item[0], reverse=True)
         return [row for _, row in ranked[:limit]]
 
-    def _count_tokens(self, text: str) -> int:
-        if not text:
-            return 0
-
-        chinese_chars = re.findall(r"[\u4e00-\u9fff]", text)
-        english_words = re.findall(r"[A-Za-z0-9_]+(?:[-'][A-Za-z0-9_]+)?", text)
-        non_space_chars = re.sub(r"\s", "", text)
-        counted_chars = len(chinese_chars) + sum(len(word) for word in english_words)
-        other_chars = max(0, len(non_space_chars) - counted_chars)
-        return max(1, int(len(chinese_chars) + len(english_words) * 1.3 + other_chars * 0.5))
-
-    def _build_text_blocks(self, hits: list, max_block_tokens: int) -> list:
+    def _build_text_blocks(self, hits: list, max_block_chars: int) -> list:
         blocks = []
         block_index = 1
 
@@ -369,14 +358,14 @@ class SearchTool(BaseTool):
             if not content:
                 continue
 
-            for part_index, part in enumerate(self._split_large_text(content, max_block_tokens), start=1):
+            for part_index, part in enumerate(self._split_large_text(content, max_block_chars), start=1):
                 blocks.append(
                     {
                         "block_index": block_index,
                         "source_document_id": hit.get("id"),
                         "chunk_order": hit.get("chunk_order"),
                         "part_index": part_index,
-                        "token_count": self._count_tokens(part),
+                        "char_count": len(part),
                         "content": part,
                     }
                 )
@@ -384,64 +373,58 @@ class SearchTool(BaseTool):
 
         return blocks
 
-    def _split_large_text(self, text: str, max_tokens: int) -> list:
-        if self._count_tokens(text) <= max_tokens:
+    def _split_large_text(self, text: str, max_chars: int) -> list:
+        if len(text) <= max_chars:
             return [text]
 
         parts = []
         current_lines = []
-        current_tokens = 0
+        current_chars = 0
 
         for line in text.splitlines():
             line = line.strip()
             if not line:
                 continue
 
-            line_tokens = self._count_tokens(line)
-            if line_tokens > max_tokens:
+            line_chars = len(line)
+            if line_chars > max_chars:
                 if current_lines:
                     parts.append("\n".join(current_lines))
                     current_lines = []
-                    current_tokens = 0
-                parts.extend(self._split_by_char_window(line, max_tokens))
+                    current_chars = 0
+                parts.extend(self._split_by_char_window(line, max_chars))
                 continue
 
-            if current_lines and current_tokens + line_tokens > max_tokens:
+            if current_lines and current_chars + line_chars > max_chars:
                 parts.append("\n".join(current_lines))
                 current_lines = [line]
-                current_tokens = line_tokens
+                current_chars = line_chars
             else:
                 current_lines.append(line)
-                current_tokens += line_tokens
+                current_chars += line_chars
 
         if current_lines:
             parts.append("\n".join(current_lines))
 
         return parts
 
-    def _split_by_char_window(self, text: str, max_tokens: int) -> list:
-        token_count = self._count_tokens(text)
-        if token_count <= max_tokens:
-            return [text]
+    def _split_by_char_window(self, text: str, max_chars: int) -> list:
+        return [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
 
-        ratio = max_tokens / token_count
-        window_size = max(200, int(len(text) * ratio))
-        return [text[i:i + window_size] for i in range(0, len(text), window_size)]
-
-    def _build_batches(self, blocks: list, target_tokens: int) -> list:
+    def _build_batches(self, blocks: list, target_chars: int) -> list:
         batches = []
         current_batch = []
-        current_tokens = 0
+        current_chars = 0
 
         for block in blocks:
-            block_tokens = block["token_count"]
-            if current_batch and current_tokens + block_tokens > target_tokens:
+            block_chars = block["char_count"]
+            if current_batch and current_chars + block_chars > target_chars:
                 batches.append(current_batch)
                 current_batch = [block]
-                current_tokens = block_tokens
+                current_chars = block_chars
             else:
                 current_batch.append(block)
-                current_tokens += block_tokens
+                current_chars += block_chars
 
         if current_batch:
             batches.append(current_batch)

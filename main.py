@@ -47,7 +47,7 @@ from Authentication.main import auth
 from LLM.url import llm_routes
 from OralService.CAnswerBoundaryProcessor import CAnswerBoundaryProcessor
 from OralService.OralSTTService import STTServicer
-from OralService.OralinterviewServiceA import InterviewServiceA
+from OralService.OralinterviewServiceB import InterviewServiceB
 from OralService.OralinterviewServiceC import InterviewServiceC
 from config import get_settings
 from server import main
@@ -101,8 +101,10 @@ def flag_enabled(value) -> bool:
 
 
 def normalize_exam_type(value) -> str:
-    exam_type = str(value or "A").strip().upper()
-    return exam_type if exam_type in {"A", "B", "C"} else "A"
+    exam_type = str(value or "").strip().upper()
+    if exam_type not in {"B", "C"}:
+        raise ValueError(f"不支持考试模式 {exam_type or '空'}；当前仅支持 B/C 模式")
+    return exam_type
 
 
 def build_startup_error(message: str, exc: Exception | None = None) -> dict:
@@ -235,14 +237,15 @@ def _create_interviewer(
     exam_type: str, exam_id: str, exam_user: dict,
     history: List[Dict[str, str]], startup_error: dict | None,
 ):
-    if exam_type == "A":
-        logger.info("Using InterviewServiceA for exam_type=A")
-        return InterviewServiceA(exam_user, history, startup_error=startup_error)
     if exam_type == "B":
         logger.info("Using follow-up interview service for exam_type=B")
-        return InterviewServiceC(exam_id=exam_id, startup_error=startup_error, mode="B")
-    logger.info("Using InterviewServiceC for exam_type=C")
-    return InterviewServiceC(exam_id=exam_id, startup_error=startup_error)
+        return InterviewServiceB(exam_id=exam_id, startup_error=startup_error)
+    if exam_type == "C":
+        logger.info("Using InterviewServiceC for exam_type=C")
+        return InterviewServiceC(exam_id=exam_id, startup_error=startup_error)
+    if startup_error is not None:
+        return InterviewServiceC(exam_id=exam_id, startup_error=startup_error)
+    raise ValueError(f"不支持考试模式 {exam_type}")
 
 
 def _build_pipeline_task(
@@ -283,7 +286,7 @@ async def run_bot(
     owner_id = pipeline_owner_id()
     pipeline_registered = False
     exam_id = str(exam_info.get("exam_id", "")).strip()
-    exam_type = normalize_exam_type(exam_info.get("exam_type") or exam_info.get("type"))
+    exam_type = str(exam_info.get("exam_type") or exam_info.get("type") or "").strip().upper()
     exam_user = {**current_user, "exam_id": exam_id, "exam_type": exam_type}
     try:
         exam_session, exam_item, exam_type = await _load_exam_context(
@@ -390,6 +393,7 @@ async def bot(runner_args: RunnerArguments, exam_info: dict, current_user: dict)
 
 app, args = main()
 app = auth(app, args)
+app.state.exam_pipeline_registry = active_exam_pipelines
 app = exam_routes(app, args)
 app = llm_routes(app, args)
 

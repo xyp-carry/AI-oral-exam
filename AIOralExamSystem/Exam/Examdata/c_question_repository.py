@@ -30,6 +30,8 @@ _QUESTION_COLUMNS = (
     "followup_order",
     "chain_depth",
     "relation",
+    "question_reason",
+    "answer_duration_seconds",
     "question_evaluation_json",
     "question_evaluation_status",
 )
@@ -75,8 +77,9 @@ def _rows_from_review(exam_id: str, review: Mapping) -> list[tuple]:
                 "result": evaluation,
                 "status": evaluation_status,
                 "error": str(item.get("question_evaluation_error") or ""),
-                "answer_version": int(item.get("answer_version") or 0),
             }
+            if is_mode_b:
+                evaluation_data["answer_version"] = int(item.get("answer_version") or 0)
             rows.append((
                 exam_id,
                 len(rows) + 1,
@@ -97,7 +100,9 @@ def _rows_from_review(exam_id: str, review: Mapping) -> list[tuple]:
                 root_order,
                 followup_order,
                 depth,
-                str(item.get("relation") or ("root" if followup_order == 0 else "followup")),
+                None,
+                str(item.get("question_reason") or item.get("relation") or ""),
+                item.get("answer_duration_seconds"),
                 to_json(evaluation_data),
                 evaluation_status,
             ))

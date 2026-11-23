@@ -85,7 +85,9 @@ class ExamQuestion(Base):
     root_order = Column(Integer)
     followup_order = Column(Integer, nullable=False, default=0)
     chain_depth = Column(Integer, nullable=False, default=0)
-    relation = Column(String(32))
+    relation = Column(String(32))  # Legacy records
+    question_reason = Column(Text)
+    answer_duration_seconds = Column(Double)
     question_evaluation_json = Column(Text)
     question_evaluation_status = Column(String(32))
     created_at = Column(DateTime, nullable=False)

@@ -1,12 +1,14 @@
-"""URL-only background analysis using the scoped UniversalAgent."""
+"""Scoped background repository analysis with optional question generation."""
 
 from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import re
 import threading
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -16,7 +18,7 @@ from fastapi import Depends, HTTPException
 from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
-from AIOralExamSystem.Agent.UniversalAgent import UniversalAgent
+from AIOralExamSystem.Agent.AnalysisAgent import AnalysisAgent
 from AIOralExamSystem.Exam.Examdata.analysis_document_repository import (
     get_analysis_document,
     get_analysis_document_metadata,
@@ -30,8 +32,12 @@ from AIOralExamSystem.Exam.Examdata.exam_repository import (
 from AIOralExamSystem.Exam.Examdata.judge_config_repository import (
     get_exam_judge_config_by_exam_item,
 )
+from AIOralExamSystem.Exam.Examdata.report_template_repository import (
+    get_exam_report_template,
+)
 from AIOralExamSystem.Tool.git.git_tool import GitRepositoryTool
 from AIOralExamSystem.report_template import ReportTemplate
+from AIOralExamSystem.Prompt.tracked_message import track_message
 from AIOralExamSystem.Exam.analysis_questions import (
     _extract_a_questions_from_report_result,
     _extract_c_core_module_questions_from_report_result,
@@ -39,6 +45,7 @@ from AIOralExamSystem.Exam.analysis_questions import (
     _save_c_core_module_questions_to_preset_questions,
 )
 from Authentication.auth import get_current_user
+from LLM.token_usage_summary import summarize_token_usage
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -46,10 +53,27 @@ _TEMPLATE_PATH = _PROJECT_ROOT / "AIOralExamSystem" / "template" / "neihe_report
 _ANALYSIS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-analysis")
 _JOBS: dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()
+_RESTARTING_EXAMS: set[str] = set()
 _MAX_PENDING_JOBS = 8
 _JOB_RETENTION_SECONDS = 24 * 60 * 60
 _REPORT_TIMEOUT_SECONDS = 900
 _QUESTIONS_TIMEOUT_SECONDS = 300
+
+
+def reserve_exam_restart(exam_id: str) -> None:
+    """Block new local analysis jobs while an exam attempt is replaced."""
+    with _JOBS_LOCK:
+        if exam_id in _RESTARTING_EXAMS or any(
+            job["exam_id"] == exam_id and job["status"] in {"queued", "running"}
+            for job in _JOBS.values()
+        ):
+            raise ValueError("EXAM_ANALYSIS_IN_PROGRESS")
+        _RESTARTING_EXAMS.add(exam_id)
+
+
+def release_exam_restart(exam_id: str) -> None:
+    with _JOBS_LOCK:
+        _RESTARTING_EXAMS.discard(exam_id)
 
 
 class AgentAnalysisRequest(BaseModel):
@@ -58,6 +82,7 @@ class AgentAnalysisRequest(BaseModel):
     url: str
     exam_id: str
     course_id: str
+    generate_questions: bool = True
 
 
 def _model_settings_for_role(config: dict, role: str = "main_judger") -> dict:
@@ -72,6 +97,13 @@ def _model_settings_for_role(config: dict, role: str = "main_judger") -> dict:
     if missing:
         raise RuntimeError(f"{role} 模型缺少配置字段：" + ", ".join(missing))
     return dict(settings)
+
+
+async def _report_template_for_exam_item(exam_item_id: str) -> ReportTemplate:
+    configured_template = await get_exam_report_template(exam_item_id)
+    if configured_template.get("configured"):
+        return ReportTemplate(configured_template)
+    return ReportTemplate.from_file(_TEMPLATE_PATH)
 
 
 def _prune_jobs(now: float) -> None:
@@ -93,6 +125,7 @@ def _record_model_round(analysis_id: str, event: str) -> None:
         if event == "started":
             job["current_round"] = job["completed_rounds"] + 1
             job["current_tool"] = None
+            job["current_tool_reason"] = None
         elif event == "completed":
             job["completed_rounds"] += 1
             job["current_round"] = None
@@ -125,24 +158,6 @@ def _analysis_document_title(agent_answer: str, markdown: str) -> str:
         if title and not re.match(r"^[0-9一二三四五六七八九十]+[、.．\s]", title):
             return title
     return "已上传的作业文档"
-
-
-def _question_prompt(exam_type: str, dimensions: list[str], question_count: int) -> str:
-    if exam_type == "C":
-        return (
-            f"报告完成后请尽量生成 {question_count} 道口试问题：优先从仓库中选择有证据的不同核心模块，"
-            "先为每个模块生成一道核验实际开发工作的题目；若模块数少于目标题数，"
-            "再从已有模块的不同技术角度补充问题。调用 record_oral_questions。"
-            "每项包含 module_name、question、Answer、aspect、source；"
-            "source 尽量给出可核查的仓库文件路径或 Git 提交。证据不足时只记录能确认的问题。"
-        )
-    return (
-        f"报告完成后请尽量生成 {question_count} 道口试问题，并调用 record_oral_questions。"
-        "题目应与仓库实际代码或文档对应；题数少于评分维度数时选择最重要的维度，"
-        "题数多于维度数时可从同一维度的不同角度提问。"
-        "每项包含 dimension、Question、standard_answer；不要编造仓库证据。"
-        f"评分维度：{dimensions if dimensions else '依据报告中的主要模块'}。"
-    )
 
 
 def _as_c_question_result(questions: list[dict], question_count: int) -> dict:
@@ -183,7 +198,7 @@ def _as_c_question_result(questions: list[dict], question_count: int) -> dict:
     )
 
 
-async def _execute_analysis(job: dict) -> dict:
+async def _execute_analysis(job: dict, record_message, record_phase_result) -> dict:
     analysis_id = job["analysis_id"]
     user_id = job["user_id"]
     course_id = job["course_id"]
@@ -191,6 +206,7 @@ async def _execute_analysis(job: dict) -> dict:
     exam_item_id = job["exam_item_id"]
     repository_url = job["url"]
     exam_type = job["exam_type"]
+    generate_questions = job["generate_questions"]
 
     config = await get_exam_judge_config_by_exam_item(exam_item_id, include_api_key=True)
     if not isinstance(config, dict):
@@ -201,38 +217,46 @@ async def _execute_analysis(job: dict) -> dict:
     exam_item = await get_exam_item_by_id(exam_item_id)
     if not isinstance(exam_item, dict):
         raise RuntimeError("考试项目不存在，无法读取 AI 解析生成题数")
-    question_count = exam_item.get("analysis_question_count")
-    if isinstance(question_count, bool) or not isinstance(question_count, int) or not 1 <= question_count <= 5:
+    question_count = exam_item.get("analysis_question_count") if generate_questions else None
+    if generate_questions and (
+        isinstance(question_count, bool) or not isinstance(question_count, int) or not 1 <= question_count <= 5
+    ):
         raise RuntimeError("考试项目的 AI 解析生成题数必须在 1 到 5 之间")
     _set_job(analysis_id, requested_question_count=question_count)
     dimensions = exam_item.get("dimension_names") if isinstance(exam_item, dict) else []
     dimensions = [str(value).strip() for value in dimensions if str(value).strip()] if isinstance(dimensions, list) else []
 
-    template = ReportTemplate.from_file(_TEMPLATE_PATH)
+    template = await _report_template_for_exam_item(exam_item_id)
     report_dir = _PROJECT_ROOT / "AIreport" / "analysis_jobs" / job["analysis_id"]
-    report_dir.mkdir(parents=True, exist_ok=False)
     report_path = template.write_report(template.initial_report(), report_dir)
-    agent = UniversalAgent(
+    agent = AnalysisAgent(
         model_settings=model_settings,
         user_id=user_id,
         course_id=course_id,
         exam_id=exam_id,
         repository_url=repository_url,
         report_path=report_path,
+        report_template=template,
+        exam_type=exam_type,
+        question_count=question_count,
+        dimensions=dimensions,
+        generate_questions=generate_questions,
         tool_event_callback=lambda name: _set_job(analysis_id, current_tool=name),
+        show_tool_reasons=True,
+        tool_reason_callback=lambda name, reason: _set_job(
+            analysis_id, current_tool=name, current_tool_reason=reason,
+        ),
         model_round_callback=lambda event: _record_model_round(analysis_id, event),
     )
-    report_prompt = (
-        "请依据本次仓库中可核查的文件和 Git 记录完成项目分析报告，"
-        "逐项填写报告模板中的所有占位符；无法确认的内容如实说明。"
-        "最终回复首行请写“标题：<本次提交的简短标题>”；无法确定时省略标题行。"
-    )
     try:
-        instruction = template.document_instruction(report_prompt, report_path)
-        _set_job(analysis_id, stage="report", current_tool=None)
+        _set_job(analysis_id, stage="report", current_tool=None, current_tool_reason=None)
         result = await asyncio.wait_for(
-            agent.run(user_prompt=instruction), timeout=_REPORT_TIMEOUT_SECONDS
+            agent.run(
+                message_callback=lambda message: record_message("report", message),
+            ),
+            timeout=_REPORT_TIMEOUT_SECONDS,
         )
+        record_phase_result("report", result)
         if not isinstance(result, dict) or result.get("agent_error"):
             raise RuntimeError(f"Agent 分析失败：{result}")
 
@@ -247,44 +271,48 @@ async def _execute_analysis(job: dict) -> dict:
         if not report_complete:
             raise RuntimeError(f"报告尚未完成；报告路径：{report_path}；剩余字段：{remaining}")
 
-        _set_job(analysis_id, stage="questions", current_tool=None)
-        question_result_from_agent = await asyncio.wait_for(
-            agent.run(
-                user_prompt=(
-                    "现在请基于刚完成的报告和当前仓库生成口试问题。"
-                    + _question_prompt(exam_type, dimensions, question_count)
-                    + "如能生成题目，必须调用 record_oral_questions，不要只在回复中列出问题。"
-                )
-            ),
-            timeout=_QUESTIONS_TIMEOUT_SECONDS,
-        )
-        if not isinstance(question_result_from_agent, dict) or question_result_from_agent.get("agent_error"):
-            raise RuntimeError(f"Agent 生成口试问题失败：{question_result_from_agent}")
+        if generate_questions:
+            _set_job(analysis_id, stage="questions", current_tool=None, current_tool_reason=None)
+            question_result_from_agent = await asyncio.wait_for(
+                agent.run(
+                    continue_previous=True,
+                    message_callback=lambda message: record_message("questions", message),
+                ),
+                timeout=_QUESTIONS_TIMEOUT_SECONDS,
+            )
+            record_phase_result("questions", question_result_from_agent)
+            if not isinstance(question_result_from_agent, dict) or question_result_from_agent.get("agent_error"):
+                raise RuntimeError(f"Agent 生成口试问题失败：{question_result_from_agent}")
     finally:
         await agent.cleanup()
 
-    _set_job(analysis_id, stage="saving", current_round=None, current_tool=None)
-    if exam_type == "C":
-        question_result = _as_c_question_result(agent.oral_questions, question_count)
-        preset_result = await _save_c_core_module_questions_to_preset_questions(
-            course_id, exam_item_id, user_id, question_result
+    _set_job(analysis_id, stage="saving", current_round=None, current_tool=None, current_tool_reason=None)
+    question_result = None
+    preset_result = None
+    saved_question_count = 0
+    question_generation_status = "skipped"
+    if generate_questions:
+        if exam_type == "C":
+            question_result = _as_c_question_result(agent.oral_questions, question_count)
+            preset_result = await _save_c_core_module_questions_to_preset_questions(
+                course_id, exam_item_id, user_id, question_result
+            )
+        else:
+            question_result = _extract_a_questions_from_report_result(
+                {"questions": agent.oral_questions}
+            )
+            question_result["questions"] = question_result["questions"][:question_count]
+            question_result["question_count"] = len(question_result["questions"])
+            preset_result = await _save_a_questions_to_preset_questions(
+                course_id, exam_item_id, user_id, question_result
+            )
+        if not preset_result.get("ok"):
+            raise RuntimeError(f"口试问题保存失败：{preset_result}")
+        saved_question_count = int(preset_result.get("saved_count") or 0)
+        question_generation_status = (
+            "complete" if saved_question_count >= question_count
+            else "partial" if saved_question_count else "empty"
         )
-    else:
-        question_result = _extract_a_questions_from_report_result(
-            {"questions": agent.oral_questions}
-        )
-        question_result["questions"] = question_result["questions"][:question_count]
-        question_result["question_count"] = len(question_result["questions"])
-        preset_result = await _save_a_questions_to_preset_questions(
-            course_id, exam_item_id, user_id, question_result
-        )
-    if not preset_result.get("ok"):
-        raise RuntimeError(f"口试问题保存失败：{preset_result}")
-    saved_question_count = int(preset_result.get("saved_count") or 0)
-    question_generation_status = (
-        "complete" if saved_question_count >= question_count
-        else "partial" if saved_question_count else "empty"
-    )
 
     updated = await update_exam_session_repository_url(
         user_id=user_id,
@@ -311,10 +339,11 @@ async def _execute_analysis(job: dict) -> dict:
         "repository_root": result.get("repository_root"),
         "branch": result.get("branch"),
         "answer": result.get("answer"),
-        "question_count": question_result["question_count"],
+        "question_count": question_result["question_count"] if question_result else 0,
         "requested_question_count": question_count,
         "saved_question_count": saved_question_count,
         "question_generation_status": question_generation_status,
+        "generate_questions": generate_questions,
         "question_result": question_result,
         "preset_question_result": preset_result,
     }
@@ -324,13 +353,77 @@ def _run_job(analysis_id: str) -> None:
     _set_job(analysis_id, status="running", stage="preparing")
     with _JOBS_LOCK:
         job = dict(_JOBS[analysis_id])
+    report_dir = _PROJECT_ROOT / "AIreport" / "analysis_jobs" / analysis_id
+    error_traceback = None
     try:
-        result = asyncio.run(_execute_analysis(job))
+        report_dir.mkdir(parents=True, exist_ok=True)
+        seen_message_ids: set[str] = set()
+        with (report_dir / "events.jsonl").open("w", encoding="utf-8") as events:
+            def record_message(stage, message) -> None:
+                message_id = getattr(message, "id", None)
+                if message_id and message_id in seen_message_ids:
+                    return
+                if message_id:
+                    seen_message_ids.add(message_id)
+                event = {
+                    "time": datetime.now(timezone.utc).isoformat(),
+                    "stage": stage,
+                    "type": "message",
+                    "message": track_message(message).model_dump(mode="json"),
+                }
+                events.write(json.dumps(event, ensure_ascii=False) + "\n")
+                events.flush()
+
+            def record_phase_result(stage, value) -> None:
+                event = {
+                    "time": datetime.now(timezone.utc).isoformat(),
+                    "stage": stage,
+                    "type": "phase_result",
+                    "result": value,
+                }
+                events.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+                events.flush()
+
+            result = asyncio.run(_execute_analysis(job, record_message, record_phase_result))
     except Exception as exc:
-        logger.exception("UniversalAgent analysis failed: {}", analysis_id)
-        _set_job(analysis_id, status="failed", stage="failed", current_round=None, current_tool=None, error=str(exc))
+        error_traceback = traceback.format_exc()
+        logger.exception("AnalysisAgent analysis failed: {}", analysis_id)
+        _set_job(analysis_id, status="failed", stage="failed", current_round=None, current_tool=None, current_tool_reason=None, error=str(exc))
     else:
-        _set_job(analysis_id, status="completed", stage="completed", current_round=None, current_tool=None, result=result)
+        _set_job(analysis_id, status="completed", stage="completed", current_round=None, current_tool=None, current_tool_reason=None, result=result)
+    finally:
+        with _JOBS_LOCK:
+            finished_job = dict(_JOBS[analysis_id])
+        if report_dir.is_dir():
+            saved_report = report_dir / "AIreport" / "report.md"
+            run_result = {
+                "analysis_id": analysis_id,
+                "status": finished_job["status"],
+                "stage": finished_job["stage"],
+                "completed_rounds": finished_job["completed_rounds"],
+                "requested_question_count": finished_job["requested_question_count"],
+                "generate_questions": finished_job["generate_questions"],
+                "result": finished_job["result"],
+                "error": finished_job["error"],
+                "traceback": error_traceback,
+                "report_path": str(saved_report) if saved_report.is_file() else None,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            }
+            try:
+                run_result["token_usage"] = summarize_token_usage(report_dir / "events.jsonl")
+            except (OSError, ValueError) as exc:
+                logger.exception("Failed to summarize analysis token usage: {}", analysis_id)
+                run_result["token_usage"] = None
+                run_result["token_usage_error"] = str(exc)
+            try:
+                temporary = report_dir / ".result.json.tmp"
+                temporary.write_text(
+                    json.dumps(run_result, ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
+                temporary.replace(report_dir / "result.json")
+            except OSError:
+                logger.exception("Failed to save analysis run result: {}", analysis_id)
 
 
 def register_agent_analysis_routes(app, args) -> None:
@@ -375,12 +468,14 @@ def register_agent_analysis_routes(app, args) -> None:
             "exam_item_id": str(session["exam_item_id"]),
             "exam_type": str(session.get("exam_type") or "A").upper(),
             "url": repository_url,
+            "generate_questions": request.generate_questions,
             "status": "queued",
             "stage": "queued",
             "current_round": None,
             "completed_rounds": 0,
             "requested_question_count": None,
             "current_tool": None,
+            "current_tool_reason": None,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": now,
             "result": None,
@@ -388,6 +483,8 @@ def register_agent_analysis_routes(app, args) -> None:
         }
         with _JOBS_LOCK:
             _prune_jobs(now)
+            if job["exam_id"] in _RESTARTING_EXAMS:
+                raise HTTPException(status_code=409, detail="考试正在重置，请稍后重试")
             pending = [item for item in _JOBS.values() if item["status"] in {"queued", "running"}]
             if any(item["exam_id"] == job["exam_id"] for item in pending):
                 raise HTTPException(status_code=409, detail="该考试已有正在进行的分析")
@@ -400,7 +497,11 @@ def register_agent_analysis_routes(app, args) -> None:
             with _JOBS_LOCK:
                 _JOBS.pop(analysis_id, None)
             raise HTTPException(status_code=503, detail="分析线程暂不可用") from exc
-        return {"analysis_id": analysis_id, "status": "queued"}
+        return {
+            "analysis_id": analysis_id,
+            "status": "queued",
+            "generate_questions": request.generate_questions,
+        }
 
     @app.get("/Agent/analysis/{analysis_id}")
     async def get_agent_analysis(
@@ -442,7 +543,9 @@ def register_agent_analysis_routes(app, args) -> None:
                     "current_round": job["current_round"],
                     "completed_rounds": job["completed_rounds"],
                     "requested_question_count": job.get("requested_question_count"),
+                    "generate_questions": job["generate_questions"],
                     "current_tool": job["current_tool"],
+                    "current_tool_reason": job.get("current_tool_reason"),
                     "updated_at": job["updated_at"],
                     "error": job["error"],
                 }
@@ -461,7 +564,9 @@ def register_agent_analysis_routes(app, args) -> None:
                 "current_round": None,
                 "completed_rounds": None,
                 "requested_question_count": None,
+                "generate_questions": None,
                 "current_tool": None,
+                "current_tool_reason": None,
                 "updated_at": document["updated_at"],
                 "error": None,
             }

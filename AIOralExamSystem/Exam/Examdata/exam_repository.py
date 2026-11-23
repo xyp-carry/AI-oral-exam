@@ -55,6 +55,8 @@ _RECORD_COLUMNS = (
     ExamQuestion.followup_order,
     ExamQuestion.chain_depth,
     ExamQuestion.relation,
+    ExamQuestion.question_reason,
+    ExamQuestion.answer_duration_seconds,
     ExamQuestion.question_evaluation_json,
     ExamQuestion.question_evaluation_status,
 )
@@ -79,6 +81,8 @@ _QUESTION_INSERT_COLUMNS = (
     "followup_order",
     "chain_depth",
     "relation",
+    "question_reason",
+    "answer_duration_seconds",
     "question_evaluation_json",
     "question_evaluation_status",
 )
@@ -164,6 +168,69 @@ async def get_exam_questions_by_exam_item(
 
 async def get_exam_session_by_exam_id(exam_id: str) -> Optional[Dict[str, object]]:
     return await asyncio.to_thread(_get_exam_session_by_exam_id_sync, exam_id)
+
+
+async def restart_exam_session(course_id: str, exam_id: str) -> Dict[str, object]:
+    """Reset oral-exam results while retaining the session's preparation data."""
+    return await asyncio.to_thread(_restart_exam_session_sync, course_id, exam_id)
+
+
+def _restart_exam_session_sync(course_id: str, exam_id: str) -> Dict[str, object]:
+    ensure_database()
+    now = datetime.now()
+    with get_engine().begin() as connection:
+        ensure_tables(connection)
+        old = connection.execute(
+            select(ExamSession.__table__)
+            .where(ExamSession.exam_id == exam_id, ExamSession.course_id == course_id)
+            .with_for_update()
+        ).mappings().first()
+        if old is None:
+            raise ValueError("EXAM_SESSION_NOT_FOUND")
+        if old["exam_active_until"] is not None and old["exam_active_until"] > now:
+            raise ValueError("EXAM_IN_PROGRESS")
+        item = connection.execute(
+            select(CourseExamItem.__table__)
+            .where(
+                CourseExamItem.exam_item_id == old["exam_item_id"],
+                CourseExamItem.course_id == course_id,
+            )
+        ).mappings().first()
+        if item is None or item["status"] != "active":
+            raise ValueError("EXAM_ITEM_NOT_ACTIVE")
+        user_id = str(old["user_id"] or "")
+        exam_item_id = str(old["exam_item_id"] or "")
+        connection.execute(delete(ExamQuestion).where(ExamQuestion.exam_id == exam_id))
+        connection.execute(
+            update(ExamSession)
+            .where(ExamSession.exam_id == exam_id)
+            .values(
+                candidate_info_json=None,
+                exam_score=None,
+                c_max_probe_turns=None,
+                question_count=0,
+                exam_dimension_scores_json=None,
+                final_review_json=None,
+                final_review_html=None,
+                exam_completed=0,
+                exam_active_token=None,
+                exam_active_until=None,
+                exam_pipeline_id=None,
+                exam_pipeline_owner=None,
+                ended_at=None,
+                created_at=now,
+            )
+        )
+        _refresh_exam_item_stats(connection, exam_item_id)
+    return {
+        "exam_id": exam_id,
+        "user_id": user_id,
+        "course_id": course_id,
+        "exam_item_id": exam_item_id,
+        "exam_type": str(item["item_type"] or ""),
+        "analysis_preserved": True,
+        "requires_repository_analysis": bool(item["need_code_repository"] and not old["repository_url"]),
+    }
 
 
 async def list_exam_sessions_by_course_and_user(
@@ -987,6 +1054,8 @@ def _insert_exam_questions(connection, exam_id: str, exam_state) -> None:
             followup_counts.get(root_id, 0) if depth else 0,
             depth,
             "followup" if depth else "root",
+            None,
+            None,
             None,
             None,
         ))

@@ -7,19 +7,21 @@ import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
+from uuid import uuid4
 
 from langchain_core.tools import BaseTool as LangChainTool
 from pydantic import BaseModel, Field
 
 from AIOralExamSystem.Agent.General_Agent import GeneralAgent
 from AIOralExamSystem.Graph.Base_graph import BaseGraph
+from AIOralExamSystem.Prompt.contextmanager import ContextManager
 
 
 MAX_STEPS = 12
 ALLOWED_TOOL_ACTIONS = frozenset({
-    "read_file", "read_lines", "search_files", "list_directory",
-    "file_info", "read_head", "read_tail", "tree", "infoSearch",
-    "git_remote_branches", "git_repository", "git_history",
+    "inspect_file", "read_file", "read_lines", "search_files",
+    "file_info", "read_head", "read_tail", "tree", "infoSearch", "folder_stats",
+    "git_remote_branches", "download_git", "git_history",
 })
 _STEP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,47}$")
 
@@ -75,14 +77,22 @@ def _parse_plan(text: str) -> DagPlan:
 class SharedDagContext:
     """One run's raw results and compact model-facing history."""
 
-    def __init__(self, task: str, max_input_tokens: int = 12000):
+    def __init__(
+        self, task: str, max_history_chars: int = 18000,
+        context_manager: ContextManager | None = None,
+    ):
         self.task = task
         self.step_outputs: dict[str, Any] = {}
+        self._context_manager = context_manager
         self.recent_events: list[dict[str, Any]] = []
         self.episode_summaries: list[str] = []
         self.overview = ""
         self._lock = asyncio.Lock()
-        self._trigger_chars = max(4000, int(int(max_input_tokens) * 0.5) * 3)
+        self._trigger_chars = max(4000, int(max_history_chars))
+
+    @property
+    def context_manager(self) -> ContextManager | None:
+        return self._context_manager
 
     async def record(self, step_id: str, action: str, result: Any) -> dict[str, Any]:
         event = {
@@ -91,7 +101,15 @@ class SharedDagContext:
             "result_preview": _preview(result, 1000),
         }
         async with self._lock:
-            self.step_outputs[step_id] = result
+            if self._context_manager is None:
+                self.step_outputs[step_id] = result
+            else:
+                prompt_id = self.step_outputs.get(step_id) or uuid4().hex
+                self._context_manager.put(
+                    prompt_id, {"step_id": step_id, "action": action, "result": result},
+                    task_id=step_id,
+                )
+                self.step_outputs[step_id] = prompt_id
             self.recent_events.append(event)
         return event
 
@@ -99,7 +117,8 @@ class SharedDagContext:
         async with self._lock:
             if step_id not in self.step_outputs:
                 raise KeyError(f"Step {step_id!r} has no output")
-            return self.step_outputs[step_id]
+            value = self.step_outputs[step_id]
+            return value if self._context_manager is None else self._context_manager.get(value)["result"]
 
     async def view(self, summarizer: GeneralAgent) -> dict[str, Any]:
         async with self._lock:
@@ -134,13 +153,21 @@ class SharedDagContext:
     async def result_previews(self) -> dict[str, str]:
         async with self._lock:
             return {
-                step_id: _preview(value, 600)
+                step_id: _preview(
+                    value if self._context_manager is None else self._context_manager.get(value)["result"],
+                    600,
+                )
                 for step_id, value in self.step_outputs.items()
             }
 
     async def raw_results(self) -> dict[str, Any]:
         async with self._lock:
-            return dict(self.step_outputs)
+            if self._context_manager is None:
+                return dict(self.step_outputs)
+            return {
+                step_id: self._context_manager.get(prompt_id)["result"]
+                for step_id, prompt_id in self.step_outputs.items()
+            }
 
     def _view_unlocked(self) -> dict[str, Any]:
         return {
@@ -189,6 +216,9 @@ class DagTaskRunner:
         )
         self.worker = GeneralAgent(dict(self.model_settings), name="DagWorker")
         self.summarizer = GeneralAgent(dict(self.model_settings), name="DagSummarizer")
+        if context.context_manager is not None:
+            for agent in (self.planner, self.worker, self.summarizer):
+                agent.bind_context(context.context_manager, prompt_id=uuid4().hex)
 
     async def run(self, task: str) -> dict[str, Any]:
         feedback = ""
@@ -212,7 +242,7 @@ class DagTaskRunner:
             for step in plan.steps
         }
         graph = BaseGraph(edges, functions, nodes=nodes)
-        output = await graph.arun({"data": {"task": task}}, include_state=True)
+        await graph.arun({"data": {"task": task}})
         final_id = plan.output_step or plan.steps[-1].id
         return {
             "ok": True,
@@ -221,7 +251,7 @@ class DagTaskRunner:
                 for step in plan.steps
             ],
             "output_step": final_id,
-            "final_output": _preview(output["node_outputs"][final_id], 3000),
+            "final_output": _preview(await self.context.get_output(final_id), 3000),
             "step_results": await self.context.result_previews(),
             "context": await self.context.view(self.summarizer),
         }
@@ -279,12 +309,9 @@ class DagTaskRunner:
         seen: set[str] = set()
         ancestors: dict[str, set[str]] = {}
         allowed = set(self.tools) | {"agent"}
-        clone_steps = 0
+        download_steps = 0
         initial_scope = json.loads(self.scope_description())
         repository_ready = bool(initial_scope.get("active_root"))
-        repository_actions = ALLOWED_TOOL_ACTIONS - {
-            "git_remote_branches", "git_repository"
-        }
         for index, step in enumerate(plan.steps):
             if not _STEP_ID.fullmatch(step.id) or step.id == "__finish__":
                 raise ValueError(f"Invalid step ID: {step.id!r}")
@@ -292,9 +319,9 @@ class DagTaskRunner:
                 raise ValueError(f"Duplicate step ID: {step.id!r}")
             if step.action not in allowed:
                 raise ValueError(f"Unknown or disallowed action: {step.action!r}")
-            if step.action == "git_repository":
-                clone_steps += 1
-                if clone_steps > 1:
+            if step.action == "download_git":
+                download_steps += 1
+                if download_steps > 1:
                     raise ValueError("A plan may select a repository only once")
             if step.depends_on is None:
                 step.depends_on = [plan.steps[index - 1].id] if index else []
@@ -305,14 +332,15 @@ class DagTaskRunner:
             ancestors[step.id] = set(step.depends_on)
             for parent in step.depends_on:
                 ancestors[step.id].update(ancestors[parent])
-            if (step.action in repository_actions and not repository_ready
+            needs_repository = step.action == "git_history"
+            if (needs_repository and not repository_ready
                     and not any(
                         previous.id in ancestors[step.id]
-                        and previous.action == "git_repository"
+                        and previous.action == "download_git"
                         for previous in plan.steps[:index]
                     )):
                 raise ValueError(
-                    f"Step {step.id!r} needs a preceding git_repository step"
+                    f"Step {step.id!r} needs a preceding download_git step"
                 )
             for reference in self._references(step.inputs):
                 if reference not in ancestors[step.id]:
@@ -350,6 +378,10 @@ class DagTaskRunner:
                 inputs = await self._resolve_inputs(step.inputs, ancestors)
                 if step.action == "agent":
                     context = await self.context.view(self.summarizer)
+                    upstream = {
+                        key: _preview(await self.context.get_output(key), 1200)
+                        for key in state.get("upstream_outputs", {})
+                    }
                     response = await self.worker.execute(
                         system_prompt=(
                             "你是 DAG 中的执行 Agent。依据共享上下文和本步骤输入完成指令。"
@@ -365,10 +397,7 @@ class DagTaskRunner:
                                 if key != "instruction"
                             },
                             "context": context,
-                            "upstream_outputs": {
-                                key: _preview(value, 1200)
-                                for key, value in state.get("upstream_outputs", {}).items()
-                            },
+                            "upstream_outputs": upstream,
                         }, ensure_ascii=False, default=str),
                     )
                     result: Any = {"answer": self.worker.message_to_text(response)}
@@ -379,7 +408,11 @@ class DagTaskRunner:
                             f"Step {step.id!r} failed: {_preview(result, 1000)}"
                         )
                 event = await self.context.record(step.id, step.action, result)
-                return {"data": result, "context_events": [event]}
+                graph_data = (
+                    {"context_step_id": step.id}
+                    if self.context.context_manager is not None else result
+                )
+                return {"data": graph_data, "context_events": [event]}
             except Exception as exc:
                 await self.context.record(step.id, step.action, {
                     "ok": False,

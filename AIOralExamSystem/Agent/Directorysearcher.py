@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 from AIOralExamSystem.Agent.base_Agent import BaseAgent
+from AIOralExamSystem.Prompt.base_prompt import BasePrompt
 from pydantic import BaseModel, Field
 
 
@@ -16,6 +17,13 @@ class Directorysearcher(BaseAgent):
         temperature: float = 0,
         show_tool_io: bool = False,
     ):
+        self.prompt_builder = BasePrompt(initial_prompt={
+            "stable": [{"title": "目录检测规则", "content": self.build_system_prompt()}],
+            "context": [],
+            "volatile": [],
+        },
+            description="识别文档显式目录的提示词与对话",
+        )
         super().__init__(
             "Directorysearcher",
             model_settings,
@@ -24,7 +32,6 @@ class Directorysearcher(BaseAgent):
             temperature,
             show_tool_io=show_tool_io,
         )
-        self.system_prompt = self.build_system_prompt()
 
     def build_system_prompt(self) -> str:
         return """
@@ -63,9 +70,6 @@ class Directorysearcher(BaseAgent):
         """
 
     async def execute(self, document_dir: str, max_preview_lines: int = 200) -> dict:
-        self.set_heartbeat_interval(1)
-        await self.start_heartbeat()
-
         try:
             document_path = self.resolve_document_path(document_dir)
             if not document_path:
@@ -87,14 +91,8 @@ class Directorysearcher(BaseAgent):
                     document_path=str(document_path),
                 )
 
-            historys = [
-                {"role": "system", "content": self.system_prompt},
-                {
-                    "role": "user",
-                    "content": self.build_user_prompt(str(document_path), preview_text),
-                },
-            ]
-            response = await self.agent.ainvoke({"messages": historys})
+            task = self.build_user_prompt(str(document_path), preview_text)
+            response = await self.ainvoke_prompt(task)
             response_text = self.message_to_text(response)
             data = self.extract_json_object(response_text)
             toc_items = self.normalize_toc_items(data.get("items") or data.get("toc_items") or [])
@@ -132,8 +130,6 @@ class Directorysearcher(BaseAgent):
                 "error_class": exc.__class__.__name__,
                 "error_message": str(exc),
             }
-        finally:
-            await self.stop_heartbeat()
 
     def resolve_document_path(self, document_dir: str) -> Optional[Path]:
         path = Path(document_dir)

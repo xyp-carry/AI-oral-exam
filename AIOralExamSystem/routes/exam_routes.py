@@ -11,6 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from AIOralExamSystem.Exam.Examdata.exam_repository import (
     get_exam_session_by_exam_id,
+    restart_exam_session,
+)
+from AIOralExamSystem.Exam.exam_restart import cleanup_exam_attempt
+from AIOralExamSystem.routes.agent_analysis_routes import (
+    release_exam_restart,
+    reserve_exam_restart,
 )
 from AIOralExamSystem.Exam.Examdata.final_review_repository import get_final_review
 from AIOralExamSystem.Exam.Examdata import (
@@ -1126,6 +1132,52 @@ def register_exam_routes(app, args):
             "success": True,
             "data": sessions,
         }
+
+    @app.post("/courses/{course_id}/exam_sessions/{exam_id}/restart")
+    async def restart_course_exam_session(
+        course_id: str,
+        exam_id: str,
+        current_user: dict = Depends(get_current_user),
+    ):
+        session = await get_exam_session_by_exam_id(exam_id)
+        if not session or str(session.get("course_id") or "") != course_id:
+            raise HTTPException(404, detail=course_error_detail("EXAM_SESSION_NOT_FOUND", "考试记录不存在"))
+        user_id = CourseService.get_user_id(current_user)
+        is_exam_user = bool(user_id and user_id == str(session.get("user_id") or ""))
+        is_owner = bool(user_id and await is_course_owner(user_id, course_id))
+        if not is_owner and not (is_exam_user and await CourseService.can_view_course(current_user, course_id)):
+            raise HTTPException(403, detail=course_error_detail("FORBIDDEN", "仅考试本人或课程负责人可以重置考试"))
+        registry = getattr(app.state, "exam_pipeline_registry", None)
+        if registry is not None and registry.is_exam_active(exam_id):
+            raise HTTPException(409, detail=course_error_detail("EXAM_IN_PROGRESS", "考试正在进行"))
+
+        try:
+            reserve_exam_restart(exam_id)
+        except ValueError as exc:
+            raise HTTPException(409, detail=course_error_detail(str(exc), "考试分析正在进行")) from exc
+        try:
+            try:
+                result = await restart_exam_session(course_id, exam_id)
+            except ValueError as exc:
+                code = str(exc)
+                status = 404 if code == "EXAM_SESSION_NOT_FOUND" else 409
+                raise HTTPException(status, detail=course_error_detail(code, code)) from exc
+            try:
+                cleanup_errors = await cleanup_exam_attempt(result)
+            except Exception as exc:
+                logger.exception("清理旧考试文件失败")
+                cleanup_errors = [{"target": "exam_artifacts", "error": str(exc)}]
+            public_result = dict(result)
+            public_result["exam_completed"] = False
+            public_result["cleanup_errors"] = cleanup_errors
+            return {"success": True, "message": "考试已重置", "data": public_result}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("重置考试失败")
+            raise HTTPException(500, detail=course_error_detail("EXAM_RESTART_FAILED", "重置考试失败")) from exc
+        finally:
+            release_exam_restart(exam_id)
 
 
     @app.put("/courses/{course_id}/exam_sessions/{exam_id}/preset_questions_usage")

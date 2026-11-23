@@ -104,7 +104,7 @@ except ImportError as e:
     ) from e
 
 
-load_dotenv(override=False)
+load_dotenv(override=True)
 os.environ["ENV"] = "local"
 
 TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel"]

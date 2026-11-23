@@ -4,7 +4,6 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from AIOralExamSystem.Agent.General_Agent import GeneralAgent
-from AIOralExamSystem.Agent.QuestionSetter import QuestionSetterAgent
 from AIOralExamSystem.Graph.Base_graph import BaseGraph, Edge, NodeFunction, NodeId
 
 
@@ -14,7 +13,6 @@ AgentRegistry = dict[str, AgentClass]
 
 AGENT_REGISTRY: AgentRegistry = {
     "general": GeneralAgent,
-    "question_setter": QuestionSetterAgent,
 }
 
 
@@ -26,25 +24,7 @@ def register_agent(name: str, agent_class: AgentClass) -> None:
 
 
 class GraphConfigLoader:
-    """Build BaseGraph from a config and an agent registry.
-
-    Config example:
-        {
-            "edges": [("module", "question")],
-            "nodes": {
-                "question": {
-                    "type": "agent",
-                    "agent": "question_setter",
-                    "init": {"document_scope": "/root/AI-Oral-exam/docs"},
-                    "execute": {
-                        "module_name": "$data.module_name",
-                        "module_content": "$data.module_content",
-                        "document_refs": "$data.document_refs",
-                    },
-                }
-            },
-        }
-    """
+    """Build BaseGraph from a config and an agent registry."""
 
     def __init__(
         self,

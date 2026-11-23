@@ -1,8 +1,12 @@
 import fnmatch
 import json
 from pathlib import Path
+from typing import Callable
+
+from pydantic import BaseModel, Field
 
 from AIOralExamSystem.Tool.base_tool import BaseTool
+from AIOralExamSystem.Tool.files.project_fs import FileToolError, ProjectFiles
 
 
 PROJECT_ROOT = Path("/root/AI-Oral-exam").resolve()
@@ -226,16 +230,41 @@ class FolderTreeTool(BaseTool):
         )
 
 
+class FolderStatsInput(BaseModel):
+    folder_path: str = Field(min_length=1, description="要递归统计的目录绝对路径，须位于当前考试目录内。")
+    file_type: list[str] | None = Field(
+        default=None,
+        description="可选的文件类型过滤，例如 ['py']、['.md'] 或 ['*.json']；省略则统计全部文件。",
+    )
+
+
 class FolderStatsTool(FolderTreeTool):
     "Count files in a project-scoped folder by optional file type."
 
-    def __init__(self, name: str):
+    def __init__(
+        self,
+        name: str,
+        allowed_scope: Callable[[], Path | None] | None = None,
+    ):
         super().__init__(name)
-        self.description = 'Count project-scoped files by type.'
+        self.allowed_scope = allowed_scope
+        self.args_schema = FolderStatsInput
+        self.description = (
+            "递归统计当前考试目录内指定目录的文件数；可按扩展名或文件名过滤。"
+            "包含隐藏目录和 .git；不读取文件正文。"
+        )
 
     def _run(
         self,
         folder_path: str,
         file_type: list[str] | None = None,
     ) -> str:
+        if self.allowed_scope is not None:
+            scope = self.allowed_scope()
+            if scope is None:
+                return self._json_error("SCOPE_NOT_FOUND", folder_path, mode="stats")
+            try:
+                folder_path = str(ProjectFiles(root=PROJECT_ROOT, scope=scope).resolve(folder_path))
+            except FileToolError as exc:
+                return self._json_error(exc.code, folder_path, mode="stats")
         return self.get_file_stats(folder_path, file_type=file_type)

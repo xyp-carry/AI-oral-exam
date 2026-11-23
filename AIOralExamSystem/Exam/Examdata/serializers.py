@@ -123,6 +123,8 @@ def record_row_to_dict(row) -> Dict[str, object]:
         "followup_order",
         "chain_depth",
         "relation",
+        "question_reason",
+        "answer_duration_seconds",
         "question_evaluation_json",
         "question_evaluation_status",
     )

@@ -24,6 +24,10 @@ class ExamPipelineRegistry:
         with self._lock:
             return pipeline_id in self._entries
 
+    def is_exam_active(self, exam_id: str) -> bool:
+        with self._lock:
+            return any(entry_exam_id == exam_id for entry_exam_id, _, _ in self._entries.values())
+
     def unregister(self, pipeline_id: str) -> None:
         with self._lock:
             self._entries.pop(pipeline_id, None)

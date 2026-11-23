@@ -1,8 +1,9 @@
-"""Server-bound filesystem scope for UniversalAgent tools."""
+"""Server-bound filesystem scope for AnalysisAgent tools."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 
@@ -27,6 +28,21 @@ class ScopeBinding:
         except ValueError:
             return None
         return root if root.is_dir() else None
+
+    def git_repository_directory(self, path: str) -> Path | None:
+        """Validate an absolute fetched branch directory within this exam."""
+        exam_root = self.exam_directory()
+        raw = Path(str(path or ""))
+        if exam_root is None or not raw.is_absolute():
+            return None
+        candidate = Path(os.path.abspath(str(raw)))
+        if candidate.parent != exam_root or candidate.is_symlink() or not candidate.is_dir():
+            return None
+        root = candidate.resolve()
+        if root.parent != exam_root:
+            return None
+        git_dir = root / ".git"
+        return root if git_dir.is_dir() and not git_dir.is_symlink() else None
 
     def report_file(self) -> Path | None:
         path = self.report_path

@@ -1,22 +1,22 @@
-"""Scoped tool groups used by UniversalAgent."""
+"""Scoped tool groups used by AnalysisAgent."""
 
 from __future__ import annotations
 
 import asyncio
-import fnmatch
+import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
-from typing import Literal
 
 from langchain_core.tools import tool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from AIOralExamSystem.Graph.dag_task import DagTaskInput, DagTaskRunner, SharedDagContext
 from AIOralExamSystem.Tool.files.filesystem_tools import (
     FILESYSTEM_TOOL_DESCRIPTIONS,
     FileInfoInput,
-    ListDirectoryInput,
+    InspectFileInput,
     ProjectFileTool,
     ReadFileInput,
     ReadHeadInput,
@@ -28,171 +28,159 @@ from AIOralExamSystem.Tool.files.filesystem_tools import (
 from AIOralExamSystem.Tool.files.info_search_tool import (
     FileReadTool,
     FileReadToolInput,
-    FileReadDescription,
     InfoSearchTool,
     InfoSearchToolInput,
-    InfoSearchDescription,
 )
-from AIOralExamSystem.Tool.files.documentoutput import RewriteTool, TextReplacement
-from AIOralExamSystem.report_template import ReportTemplate
-from AIOralExamSystem.Tool.files.project_fs import MAX_ENTRIES, FileToolError, ProjectFiles
+from AIOralExamSystem.Tool.files.folder_tool import FolderStatsTool
+from AIOralExamSystem.Tool.files.report_tools import (
+    CheckReportTool,
+    FillReportFieldsTool,
+    ReadReportTool,
+)
 from AIOralExamSystem.Tool.git.git_tool import (
-    GitHistoryTool,
     GitRemoteBranchesTool,
     GitRepositoryTool,
 )
 
 
-class _BoundReportRewriteTool(RewriteTool):
-    """Allow the existing replacement logic to edit exactly one trusted report."""
-
-    def __init__(self, path: Path):
-        super().__init__("universal_report_rewrite")
-        self.bound_path = path
-
-    def _resolve_file_path(self, file_path: str) -> Path | None:
-        requested = Path(file_path)
-        if requested != self.bound_path or requested.is_symlink():
-            return None
-        try:
-            resolved = requested.resolve(strict=True)
-        except OSError:
-            return None
-        return resolved if resolved == self.bound_path and resolved.is_file() else None
+MAX_AGENT_FILE_RESULT_CHARS = 32_000
 
 
-class CloneRepositoryInput(BaseModel):
-    branch: str | None = Field(
-        default=None,
-        description="要克隆的远程分支；不填时使用查询到的默认分支。",
-    )
+class DownloadGitInput(BaseModel):
+    repo_url: str = Field(min_length=1, description="必填；当前任务提供的 Git 仓库地址。")
+    branch: str = Field(min_length=1, description="必填；明确的远程分支名。可先用 git_remote_branches 查询。")
+
+    @field_validator("repo_url", "branch")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("repo_url and branch must not be blank")
+        return normalized
+
+
+class GitRemoteBranchesInput(BaseModel):
+    repo_url: str = Field(min_length=1, description="要查询分支的远端 Git 仓库地址。")
 
 
 class GitHistoryInput(BaseModel):
-    mode: str = Field(default="history", description="history 或 commit_detail")
-    commit_hash: str | None = Field(default=None, description="commit_detail 模式的提交 ID")
-    since: str | None = Field(default=None, description="history 模式的起始时间，使用 ISO 8601 格式")
+    repository_root: str = Field(description="download_git 返回的仓库绝对路径。")
+    since: str | None = Field(default=None, description="可选的起始时间，例如 2025-09-01T00:00:00+08:00。")
+    max_count: int = Field(default=100, ge=1, le=200, description="最多返回的提交数，范围 1 到 200。")
+
+
+class AOralQuestion(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    dimension: str = Field(min_length=1, description="评分维度")
+    Question: str = Field(min_length=1, description="口试问题")
+    standard_answer: str = Field(min_length=1, description="参考答案或要点")
+
+    @field_validator("dimension", "Question", "standard_answer")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("question fields must not be blank")
+        return normalized
+
+
+class COralQuestion(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    module_name: str = Field(min_length=1, description="核心模块名称")
+    question: str = Field(min_length=1, description="口试问题")
+    Answer: str = Field(min_length=1, description="参考答案或要点")
+    aspect: str = Field(min_length=1, description="考察方面")
+    source: list[dict] | dict = Field(description="文件和行号等证据来源")
+
+    @field_validator("module_name", "question", "Answer", "aspect")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("question fields must not be blank")
+        return normalized
 
 
 class RecordOralQuestionsInput(BaseModel):
-    questions: list[dict] = Field(
+    questions: list[AOralQuestion | COralQuestion] = Field(
+        min_length=1, max_length=20,
         description="口试问题列表。A 类问题包含 dimension、Question、standard_answer；"
                     "C 类问题包含 module_name、question、Answer、aspect、source。"
     )
 
 
-class FolderStatsInput(BaseModel):
-    path: str = Field(default=".", description="当前选中分支仓库内要统计的目录；默认为仓库根目录。")
-    operation: Literal["count", "full"] = Field(
-        default="count",
-        description="count 按可选类型过滤且受 max_entries 限制；full 完整统计代码、文档和其他普通文件。",
-    )
-    file_type: list[str] | None = Field(
-        default=None,
-        description="count 操作可用的文件名或扩展名过滤规则；不填时统计所有普通文件。",
-    )
-    max_entries: int = Field(
-        default=MAX_ENTRIES, ge=1, le=MAX_ENTRIES,
-        description="count 操作最多遍历的目录条目数；达到上限时结果标记 truncated。",
-    )
-
-
-_CODE_FILE_SUFFIXES = frozenset({
-    "c", "cc", "cpp", "cxx", "h", "hpp", "py", "rs", "go", "java",
-    "js", "ts", "tsx", "sh", "bat", "ps1", "cmake", "sql",
-})
-_CODE_FILE_NAMES = frozenset({"makefile", "kconfig", "cmakelists.txt", "dockerfile"})
-_DOC_FILE_SUFFIXES = frozenset({"md", "markdown", "txt", "rst", "doc", "docx", "pdf"})
-
-
-def _full_file_counts(folder: Path) -> dict[str, int]:
-    counts = {"total_files": 0, "code_files": 0, "doc_files": 0, "other_files": 0}
-    pending = [folder]
-    while pending:
-        with os.scandir(pending.pop()) as children:
-            for entry in children:
-                if entry.is_dir(follow_symlinks=False):
-                    pending.append(Path(entry.path))
-                elif entry.is_file(follow_symlinks=False):
-                    name = entry.name.casefold()
-                    suffix = Path(name).suffix.lstrip(".")
-                    if name in _CODE_FILE_NAMES or suffix in _CODE_FILE_SUFFIXES:
-                        category = "code_files"
-                    elif suffix in _DOC_FILE_SUFFIXES:
-                        category = "doc_files"
-                    else:
-                        category = "other_files"
-                    counts["total_files"] += 1
-                    counts[category] += 1
-    return counts
-
-
 class ToolOperator:
-    """Mixin that builds tools using UniversalAgent's bound scope and run state."""
-
-    def _bound_report_file(self) -> tuple[Path | None, str | None]:
-        if self.scope_binding.report_path is None:
-            return None, self._json({"ok": False, "flag": "REPORT_NOT_BOUND"})
-        path = self.scope_binding.report_file()
-        if path is None:
-            return None, self._json({
-                "ok": False, "flag": "REPORT_PATH_CHANGED",
-                "message": "报告路径不存在或已发生重定向。",
-            })
-        return path, None
+    """Mixin that builds tools using AnalysisAgent's bound scope and run state."""
 
     def _scope(self) -> Path | None:
         return self.scope_binding.repository_directory(self.active_root)
 
+    def _file_scope(self) -> Path | None:
+        """File queries stay inside the initially bound exam root."""
+        return self._exam_scope()
+
+    def _file_project_root(self) -> Path | None:
+        """Optional trusted filesystem root for test-bound workspaces."""
+        return None
+
+    def _repository_target_root(
+        self, repo_url: str, branch: str, cache_tool: GitRepositoryTool,
+    ) -> Path:
+        """Keep each remote and branch under the initial download root."""
+        root = self._exam_scope()
+        if root is None:
+            raise ValueError("download root is unavailable")
+        suffix = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:12]
+        return root / f"{cache_tool._safe_path_part(branch)}_{suffix}"
+
     def _exam_scope(self) -> Path | None:
         return self.scope_binding.exam_directory()
 
-    def _resolve_file_path(self, path: str, root: Path | None) -> tuple[str | None, str | None]:
-        if root is None:
-            return None, self._json({
-                "ok": False,
-                "flag": "REPOSITORY_NOT_READY",
-                "message": "先调用 git_repository 获取考试目录中的仓库。",
-            })
-        try:
-            resolved = ProjectFiles(scope=root).resolve(path)
-        except FileToolError as exc:
-            return None, self._json({
-                "ok": False,
-                "flag": exc.code,
-                "message": str(exc),
-            })
-        return str(resolved), None
-
     async def _file(self, operation: str, **kwargs) -> str:
-        root = self._scope()
+        root = self._file_scope()
         if root is None:
             return self._json({
                 "ok": False,
-                "flag": "REPOSITORY_NOT_READY",
-                "message": "先调用 git_repository 获取或选定仓库分支。",
+                "flag": "FILE_ROOT_UNAVAILABLE",
+                "message": "初始文件根目录不可用。",
             })
         result = await ProjectFileTool(
-            f"universal_{operation}",
+            f"analysis_{operation}",
             operation=operation,
             scope_root=root,
+            project_root=self._file_project_root(),
         ).execute(**kwargs)
-        return result if isinstance(result, str) else self._json(result)
+        rendered = result if isinstance(result, str) else self._json(result)
+        if len(rendered) > MAX_AGENT_FILE_RESULT_CHARS:
+            return self._json({
+                "ok": False,
+                "tool": operation,
+                "flag": "FILE_RESULT_TOO_LARGE",
+                "message": "文件结果过大；请先用 inspect_file 或 file_info，随后缩小读取范围。二进制文件只需核对元信息。",
+                "result_chars": len(rendered),
+                "max_result_chars": MAX_AGENT_FILE_RESULT_CHARS,
+            })
+        return rendered
 
-    async def _remote_branches(self) -> dict:
-        if not self.repository_url:
+    async def _remote_branches(self, repo_url: str) -> dict:
+        repo_url = str(repo_url or "").strip()
+        if not repo_url:
             return {
                 "ok": False,
                 "flag": "REPOSITORY_URL_REQUIRED",
-                "message": "构造 Agent 时需要绑定 repository_url。",
+                "message": "请提供 repo_url。",
             }
-        if self.branch_info is not None:
-            return self.branch_info
-        branch_tool = GitRemoteBranchesTool("universal_git_remote_branches")
+        cached = self._remote_branch_cache.get(repo_url)
+        if cached is not None:
+            return cached
+        branch_tool = GitRemoteBranchesTool("analysis_git_remote_branches")
         branch_tool.timeout_seconds = 120
-        result = await branch_tool.execute(repo_url=self.repository_url)
+        result = await branch_tool.execute(repo_url=repo_url)
         data = json.loads(result) if isinstance(result, str) else result
         if isinstance(data, dict) and data.get("ok"):
+            self._remote_branch_cache[repo_url] = data
             self.branch_info = data
             self.update_prompt_context(
                 "repository",
@@ -205,6 +193,10 @@ class ToolOperator:
 
     def build_file_tools(self):
         """Return repository and exam file tools, plus optional report tools."""
+        @tool(args_schema=InspectFileInput, description=FILESYSTEM_TOOL_DESCRIPTIONS["inspect_file"])
+        async def inspect_file(path: str) -> str:
+            return await self._file("inspect_file", path=path)
+
         @tool(args_schema=ReadFileInput, description=FILESYSTEM_TOOL_DESCRIPTIONS["read_file"])
         async def read_file(
             path: str, offset: int = 0, length: int | None = None,
@@ -224,7 +216,7 @@ class ToolOperator:
 
         @tool(args_schema=SearchFilesInput, description=FILESYSTEM_TOOL_DESCRIPTIONS["search_files"])
         async def search_files(
-            pattern: str, path: str = ".", regex: bool = False,
+            pattern: str, path: str, regex: bool = False,
             context: int = 0, case_sensitive: bool = False,
             file_globs: list[str] | None = None, max_matches: int = 200,
             timeout_seconds: int = 10,
@@ -234,16 +226,6 @@ class ToolOperator:
                 context=context, case_sensitive=case_sensitive,
                 file_globs=file_globs or [], max_matches=max_matches,
                 timeout_seconds=timeout_seconds,
-            )
-
-        @tool(args_schema=ListDirectoryInput, description=FILESYSTEM_TOOL_DESCRIPTIONS["list_directory"])
-        async def list_directory(
-            path: str = ".", recursive: bool = False, pattern: str = "*",
-            max_entries: int = 5000,
-        ) -> str:
-            return await self._file(
-                "list_directory", path=path, recursive=recursive,
-                pattern=pattern, max_entries=max_entries,
             )
 
         @tool(args_schema=FileInfoInput, description=FILESYSTEM_TOOL_DESCRIPTIONS["file_info"])
@@ -259,332 +241,251 @@ class ToolOperator:
             return await self._file("read_tail", path=path, n=n)
 
         @tool(args_schema=TreeInput, description=FILESYSTEM_TOOL_DESCRIPTIONS["tree"])
-        async def tree(
-            path: str = ".", depth: int = 2, max_entries: int = 5000,
-        ) -> str:
-            return await self._file(
-                "tree", path=path, depth=depth, max_entries=max_entries,
-            )
+        async def tree(path: str, offset: int = 0) -> str:
+            return await self._file("tree", path=path, offset=offset)
 
-        @tool(
+        infoSearch = InfoSearchTool(
+            "infoSearch",
+            allowed_scope=self._exam_scope,
             args_schema=InfoSearchToolInput,
-            description=InfoSearchDescription.format(
-                allowed_scope="当前 user_id/course_id/exam_id 对应的考试目录",
-            ),
-        )
-        async def infoSearch(
-            query: str, file_globs: list[str] | None = None,
-            case_sensitive: bool = False, regex: bool = False,
-            context_lines: int = 0, max_matches: int = 200,
-        ) -> str:
-            root = self._exam_scope()
-            if root is None:
-                return self._json({
-                    "ok": False, "flag": "REPOSITORY_NOT_READY",
-                    "message": "先调用 git_repository 获取考试目录中的仓库。",
-                })
-            result = await InfoSearchTool("universal_info_search", allowed_scope=root).execute(
-                scope_path=str(root), query=query, file_globs=file_globs or [],
-                case_sensitive=case_sensitive, regex=regex,
-                context_lines=context_lines, max_matches=max_matches,
-            )
-            return result if isinstance(result, str) else self._json(result)
+        ).to_langchain_tool()
 
-        @tool(
+        readFile = FileReadTool(
+            "readFile",
+            allowed_scope=self._exam_scope,
             args_schema=FileReadToolInput,
-            description=FileReadDescription.format(
-                allowed_scope="当前 user_id/course_id/exam_id 对应的考试目录",
-            ),
-        )
-        async def readFile(
-            file_path: str, start_line: int | None = None,
-            end_line: int | None = None, max_bytes: int = 200_000,
-        ) -> str:
-            root = self._exam_scope()
-            resolved, error = self._resolve_file_path(file_path, root)
-            if error:
-                return error
-            result = await FileReadTool("universal_legacy_file_read", allowed_scope=root).execute(
-                scope_path=str(root), file_path=resolved,
-                start_line=start_line, end_line=end_line, max_bytes=max_bytes,
-            )
-            return result if isinstance(result, str) else self._json(result)
+            project_root_provider=self._file_project_root,
+        ).to_langchain_tool()
 
-        @tool(description=(
-            "查看当前选中分支仓库中指定目录的层级树；path 默认为仓库根目录。"
-            "最多展开 20 层，max_entries 限制遍历节点数，truncated 表示节点数达到上限。"
-            "include_files/include_dirs 控制普通文件和目录节点是否显示；"
-            "符号链接作为 symlink 节点显示，但不会沿链接进入目标目录。"
-        ))
-        async def folderTree(
-            path: str = ".", max_entries: int = 5000,
-            include_files: bool = True, include_dirs: bool = True,
-        ) -> str:
-            result = json.loads(await self._file(
-                "tree", path=path, depth=20, max_entries=max_entries,
-            ))
-            if not result.get("ok"):
-                return self._json(result)
-            root_node = result.get("data", {}).get("tree")
-            if isinstance(root_node, dict):
-                def filter_node(node: dict, is_root: bool = False) -> dict | None:
-                    kind = node.get("type")
-                    if not is_root and (
-                        (kind == "file" and not include_files)
-                        or (kind == "directory" and not include_dirs)
-                    ):
-                        return None
-                    filtered = dict(node)
-                    if isinstance(node.get("children"), list):
-                        filtered["children"] = [
-                            item for child in node["children"]
-                            if (item := filter_node(child)) is not None
-                        ]
-                    return filtered
-                result["data"]["tree"] = filter_node(root_node, is_root=True)
-            return self._json(result)
-
-        @tool(
-            args_schema=FolderStatsInput,
-            description="统计当前选中分支仓库内的普通文件，不计目录和符号链接；operation=count 可按类型过滤，operation=full 完整统计代码、文档和其他文件。",
-        )
-        async def folderStats(
-            path: str = ".", operation: Literal["count", "full"] = "count",
-            file_type: list[str] | None = None, max_entries: int = MAX_ENTRIES,
-        ) -> str:
-            if operation == "full":
-                if file_type:
-                    return self._json({
-                        "ok": False, "error_type": "INVALID_INPUT",
-                        "error_message": "full 操作不接受 file_type 过滤。",
-                    })
-                root = self._scope()
-                if root is None:
-                    return self._json({
-                        "ok": False, "flag": "REPOSITORY_NOT_READY",
-                        "message": "先调用 git_repository 获取或选定仓库分支。",
-                    })
-                try:
-                    folder = ProjectFiles(scope=root).resolve(path)
-                    if not folder.exists():
-                        raise FileToolError("DIRECTORY_NOT_FOUND", "directory does not exist")
-                    if not folder.is_dir():
-                        raise FileToolError("PATH_IS_NOT_DIRECTORY", "path is not a directory")
-                    counts = await asyncio.to_thread(_full_file_counts, folder)
-                except FileToolError as exc:
-                    return self._json({
-                        "ok": False, "error_type": exc.code,
-                        "error_message": str(exc), "folder_path": path,
-                    })
-                except OSError as exc:
-                    return self._json({
-                        "ok": False, "error_type": "FILESYSTEM_ERROR",
-                        "error_message": str(exc), "folder_path": path,
-                    })
-                return self._json({
-                    "ok": True, "mode": "stats", "operation": "full",
-                    "folder_path": path, "file_type": [], "file_count": counts["total_files"],
-                    **counts, "truncated": False,
-                })
-            result = json.loads(await self._file(
-                "list_directory", path=path, recursive=True,
-                max_entries=max_entries,
-            ))
-            if not result.get("ok"):
-                return self._json(result)
-            filters = [str(item).strip() for item in file_type or [] if str(item).strip()]
-            entries = result.get("data", {}).get("entries") or []
-            def matches(name: str) -> bool:
-                if not filters:
-                    return True
-                return any(
-                    fnmatch.fnmatch(name, item)
-                    or (item.startswith(".") and name.endswith(item))
-                    or (not any(char in item for char in "*?.")
-                        and name.endswith("." + item))
-                    for item in filters
-                )
-            count = sum(
-                1 for entry in entries
-                if entry.get("type") == "file" and matches(str(entry.get("name") or ""))
-            )
-            return self._json({
-                "ok": True,
-                "mode": "stats",
-                "folder_path": path,
-                "file_type": filters,
-                "file_count": count,
-                "truncated": bool(result.get("truncated")),
-            })
+        folder_stats = FolderStatsTool(
+            "folder_stats", allowed_scope=self._exam_scope,
+        ).to_langchain_tool()
 
         report_tools = []
         if self.report_path is not None:
-            @tool(description="读取已绑定的 Markdown 报告；start_line/end_line 是从 1 开始的行号。")
-            async def read_report(start_line: int = 1, end_line: int = 120) -> str:
-                path, error = self._bound_report_file()
-                if error:
-                    return error
-                if start_line < 1 or end_line < start_line or end_line - start_line >= 120:
-                    return self._json({
-                        "ok": False, "flag": "INVALID_LINE_RANGE",
-                        "message": "一次最多读取 120 行，行号从 1 开始。",
-                    })
-                lines = path.read_text(encoding="utf-8").splitlines()
-                excerpt = [
-                    f"{index + 1}: {line}"
-                    for index, line in enumerate(lines)
-                    if start_line <= index + 1 <= end_line
-                ]
-                return self._json({
-                    "ok": True, "file_path": str(path),
-                    "total_lines": len(lines), "content": "\n".join(excerpt),
-                })
-
-            @tool(description="仅修改已绑定的报告文件；传入 old_text/new_text 替换列表，无需传路径。")
-            async def rewriteDocument(replacements: list[TextReplacement]) -> str:
-                path, error = self._bound_report_file()
-                if error:
-                    return error
-                raw = await _BoundReportRewriteTool(path).execute(
-                    file_path=str(path), replacements=replacements,
-                )
-                data = json.loads(raw) if isinstance(raw, str) else raw
-                if not isinstance(data, dict):
-                    return self._json({
-                        "ok": False, "flag": "INVALID_REWRITE_RESULT",
-                    })
-                if data.get("ok"):
-                    self.report_write_count += 1
-                    return self._json({
-                        "ok": True, "flag": "REPORT_UPDATED",
-                        "file_path": str(path),
-                        "replacement_count": data.get("replacement_count"),
-                        "replaced_count": data.get("replaced_count"),
-                    })
-                return self._json(data)
-
-            @tool(description="检查报告中仍未填写的 FIELD 占位符；修改后调用。")
-            async def check_report() -> str:
-                path, error = self._bound_report_file()
-                if error:
-                    return error
-                remaining = ReportTemplate.remaining_fields(
-                    path.read_text(encoding="utf-8")
-                )
-                return self._json({
-                    "ok": True, "file_path": str(path),
-                    "write_count": self.report_write_count,
-                    "remaining_count": len(remaining),
-                    "remaining_fields": remaining,
-                })
-
-            report_tools = [read_report, rewriteDocument, check_report]
+            report_tools = [
+                ReadReportTool(self).to_langchain_tool(),
+                FillReportFieldsTool(self).to_langchain_tool(),
+                CheckReportTool(self).to_langchain_tool(),
+            ]
 
         return ([
-            read_file, read_lines, search_files, list_directory,
+            inspect_file, read_file, read_lines, search_files,
             file_info, read_head, read_tail, tree,
-            infoSearch, readFile, folderTree, folderStats,
+            infoSearch, readFile, folder_stats,
         ], report_tools)
 
     def build_git_tools(self):
-        """Return tools for the bound repository URL and active branch."""
-        @tool(description="查询已绑定仓库的远程分支名称、数量和默认分支，不克隆。")
-        async def git_remote_branches() -> str:
-            return self._json(await self._remote_branches())
-
+        """Expose three fixed Git operations instead of arbitrary Git arguments."""
         @tool(
-            args_schema=CloneRepositoryInput,
-            description="从已绑定仓库 URL 获取指定分支；分支必须来自远程分支列表。",
+            "git_remote_branches",
+            args_schema=GitRemoteBranchesInput,
+            description="查看远端 Git 仓库的分支列表、分支总数和默认分支；不下载仓库。",
         )
-        async def git_repository(branch: str | None = None) -> str:
-            info = await self._remote_branches()
-            if not info.get("ok"):
-                return self._json(info)
-            selected = str(
-                self.requested_branch or branch or info.get("default_branch") or ""
-            ).strip()
-            if not selected:
-                return self._json({
-                    "ok": False, "flag": "BRANCH_REQUIRED",
-                    "message": "远程默认分支不可用，请指定一个远程分支。",
-                    "branches": info.get("branches", []),
-                })
-            if selected not in info.get("branches", []):
-                return self._json({
-                    "ok": False, "flag": "BRANCH_NOT_FOUND",
-                    "message": "指定分支不在远程分支列表中。",
-                    "branches": info.get("branches", []),
-                })
-            cache_tool = GitRepositoryTool("universal_git_repository")
-            cache_tool.timeout_seconds = 300
-            result = await cache_tool.execute(
-                repo_url=self.repository_url,
-                user_uuid=self.user_id,
-                course_id=self.course_id,
-                exam_id=self.exam_id,
-                git_branch=selected,
-                branch=selected,
-                reload=False,
-            )
-            data = json.loads(result) if isinstance(result, str) else result
-            if not isinstance(data, dict) or data.get("mode") != "stored_repository":
-                message = (
-                    data.get("error") or data.get("error_message") or data.get("message")
-                    if isinstance(data, dict) else None
-                )
-                return self._json({
-                    "ok": False, "flag": "GIT_REPOSITORY_FAILED",
-                    "message": message or "获取仓库失败",
-                })
-            expected = cache_tool._repo_cache_root(
-                None, self.user_id, self.repository_url,
-                self.course_id, self.exam_id, selected,
-            ).resolve()
-            actual = Path(str(data.get("repository_root") or "")).resolve()
-            if actual != expected or not actual.is_dir():
-                return self._json({
-                    "ok": False, "flag": "REPOSITORY_SCOPE_MISMATCH",
-                    "message": "仓库目录与当前用户、课程、考试范围不匹配。",
-                })
-            self.active_root = actual
-            self.active_branch = str(data.get("branch") or selected)
-            self.update_prompt_context(
-                "repository",
-                {
-                    "active_branch": self.active_branch,
-                },
-            )
-            return self._json({
-                "ok": True,
-                "flag": "GIT_REPOSITORY_READY",
-                "repository_root": str(actual),
-                "branch": self.active_branch,
-                "branch_count": info.get("branch_count"),
-                "default_branch": info.get("default_branch"),
-                "cached": bool(data.get("cached")),
-            })
+        async def git_remote_branches(repo_url: str) -> str:
+            return self._json(await self._remote_branches(repo_url))
 
         @tool(
+            "download_git",
+            args_schema=DownloadGitInput,
+            description=(
+                "按必填 repo_url 和 branch 下载 Git 仓库。下载目录由服务端固定；"
+                "返回 repository_root。未知分支时先用 git_remote_branches 查询远端。"
+            ),
+        )
+        async def download_git(repo_url: str, branch: str) -> str:
+            return await self._git_clone(repo_url, branch)
+
+        @tool(
+            "git_history",
             args_schema=GitHistoryInput,
-            description="读取当前仓库的 Git 提交历史或指定提交详情。",
+            description=(
+                "读取已下载仓库当前分支的提交更新日志，返回哈希、时间、作者和标题。"
+                "可指定起始时间和最多 200 条；repository_root 必须来自 download_git。"
+            ),
         )
         async def git_history(
-            mode: str = "history", commit_hash: str | None = None,
-            since: str | None = None,
+            repository_root: str, since: str | None = None, max_count: int = 100,
         ) -> str:
-            root = self._scope()
-            if root is None:
-                return self._json({
-                    "ok": False, "flag": "REPOSITORY_NOT_READY",
-                    "message": "先调用 git_repository 获取仓库。",
-                })
-            result = await GitHistoryTool("universal_git_history").execute(
-                repo_path=str(root), mode=mode, commit_hash=commit_hash,
-                since=since,
-            )
-            return result if isinstance(result, str) else self._json(result)
+            return await self._git_history(repository_root, since, max_count)
 
-        return [git_remote_branches, git_repository, git_history]
+        return [git_remote_branches, download_git, git_history]
+
+    async def _git_clone(self, repo_url: str, branch: str) -> str:
+        repo_url = str(repo_url or "").strip()
+        selected = str(branch or "").strip()
+        if not repo_url or not selected:
+            return self._json({
+                "ok": False, "flag": "DOWNLOAD_INPUT_REQUIRED",
+                "message": "下载 Git 仓库必须同时提供 repo_url 和 branch。",
+            })
+        info = await self._remote_branches(repo_url)
+        if not info.get("ok"):
+            return self._json(info)
+        if selected not in info.get("branches", []):
+            return self._json({
+                "ok": False, "flag": "BRANCH_NOT_FOUND",
+                "message": "指定分支不在远程分支列表中。",
+                "branches": info.get("branches", []),
+            })
+        cache_tool = GitRepositoryTool("download_git_clone")
+        cache_tool.timeout_seconds = 300
+        target_root = self._repository_target_root(repo_url, selected, cache_tool)
+        result = await cache_tool.execute(
+            repo_url=repo_url,
+            user_uuid=self.user_id,
+            course_id=self.course_id,
+            exam_id=self.exam_id,
+            git_branch=selected,
+            branch=selected,
+            reload=False,
+            target_root=str(target_root),
+        )
+        data = json.loads(result) if isinstance(result, str) else result
+        if not isinstance(data, dict) or data.get("mode") != "stored_repository":
+            message = (
+                data.get("error") or data.get("error_message") or data.get("message")
+                if isinstance(data, dict) else None
+            )
+            return self._json({
+                "ok": False, "flag": "GIT_REPOSITORY_FAILED",
+                "message": message or "获取仓库失败",
+            })
+        expected = target_root.resolve()
+        actual = Path(str(data.get("repository_root") or "")).resolve()
+        if actual != expected or not actual.is_dir():
+            return self._json({
+                "ok": False, "flag": "REPOSITORY_SCOPE_MISMATCH",
+                "message": "仓库目录与当前用户、课程、考试范围不匹配。",
+            })
+        exam_root = self._exam_scope()
+        if exam_root is None or actual.parent != exam_root:
+            return self._json({
+                "ok": False, "flag": "REPOSITORY_SCOPE_MISMATCH",
+                "message": "仓库不在当前考试目录的分支目录下。",
+            })
+        self.active_root = actual
+        self.active_branch = str(data.get("branch") or selected)
+        self.active_repo_url = repo_url
+        self.update_prompt_context(
+            "repository",
+            {
+                "active_branch": self.active_branch,
+            },
+        )
+        return self._json({
+            "ok": True,
+            "flag": "GIT_REPOSITORY_READY",
+            "exam_root": str(exam_root),
+            "repository_root": str(actual),
+            "repo_url": repo_url,
+            "branch": self.active_branch,
+            "branch_count": info.get("branch_count"),
+            "default_branch": info.get("default_branch"),
+            "cached": bool(data.get("cached")),
+        })
+
+    def _validated_git_repository(self, repository_root: str) -> tuple[Path | None, dict | None]:
+        if not str(repository_root or "").strip() or not Path(str(repository_root)).is_absolute():
+            return None, {
+                "ok": False, "flag": "ABSOLUTE_PATH_REQUIRED",
+                "message": "repository_root 必须是下载仓库的完整绝对路径。",
+            }
+        root = self.scope_binding.git_repository_directory(repository_root)
+        if root is None:
+            return None, {
+                "ok": False, "flag": "GIT_REPOSITORY_PATH_INVALID",
+                "message": "repository_root 必须是当前下载根目录下已获取仓库的绝对路径。",
+            }
+        cache_tool = GitRepositoryTool("git_history_scope")
+        manifest_path = cache_tool._repo_manifest_path(root)
+        try:
+            manifest = (
+                json.loads(manifest_path.read_text(encoding="utf-8"))
+                if not manifest_path.is_symlink() else None
+            )
+        except (OSError, ValueError):
+            manifest = None
+        if not isinstance(manifest, dict) or any((
+            not manifest.get("repo_url"),
+            manifest.get("user_uuid") != self.user_id,
+            manifest.get("course_id") != self.course_id,
+            manifest.get("exam_id") != self.exam_id,
+            manifest.get("source_type") != "git",
+            Path(str(manifest.get("repository_root") or "")).resolve() != root,
+            not manifest.get("git_branch"),
+            self._repository_target_root(
+                str(manifest.get("repo_url") or ""),
+                str(manifest.get("git_branch") or ""),
+                cache_tool,
+            ).resolve() != root,
+        )):
+            return None, {
+                "ok": False, "flag": "REPOSITORY_SCOPE_MISMATCH",
+                "message": "repository_root 未对应当前考试中已下载的仓库。",
+            }
+        return root, None
+
+    async def _git_history(
+        self, repository_root: str, since: str | None, max_count: int,
+    ) -> str:
+        root, error = self._validated_git_repository(repository_root)
+        if error is not None:
+            return self._json(error)
+        assert root is not None
+        command = [
+            "git", "--no-pager", "-c", "core.fsmonitor=false",
+            "-C", str(root), "log", f"--max-count={max_count}",
+            "--date=iso-strict", "--pretty=format:%H%x1f%h%x1f%aI%x1f%an%x1f%s",
+        ]
+        if since is not None and since.strip():
+            command.append(f"--since={since.strip()}")
+        environment = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith("GIT_")
+        }
+        environment.update({
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_PAGER": "cat",
+        })
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run, command, cwd=root, env=environment,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=30, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return self._json({
+                "ok": False, "flag": "GIT_HISTORY_TIMEOUT",
+                "message": "读取 Git 更新日志超过 30 秒。",
+            })
+        except OSError as exc:
+            return self._json({
+                "ok": False, "flag": "GIT_HISTORY_FAILED",
+                "message": str(exc),
+            })
+        if result.returncode != 0:
+            return self._json({
+                "ok": False, "flag": "GIT_HISTORY_FAILED",
+                "repository_root": str(root), "exit_code": result.returncode,
+                "message": result.stderr[:2000],
+            })
+        commits = []
+        for line in result.stdout.splitlines():
+            parts = line.split("\x1f", 4)
+            if len(parts) == 5:
+                commits.append({
+                    "commit_hash": parts[0], "short_hash": parts[1],
+                    "date": parts[2], "author": parts[3], "subject": parts[4],
+                })
+        return self._json({
+            "ok": True, "flag": "GIT_HISTORY_READY",
+            "repository_root": str(root),
+            "since": since, "max_count": max_count, "commits": commits,
+        })
 
     def build_task_tools(self):
         """Return the DAG tool; its registered tools are read when invoked."""
@@ -595,11 +496,12 @@ class ToolOperator:
         async def run_dag_task(task: str) -> str:
             if self._dag_context is None:
                 self._dag_context = SharedDagContext(
-                    task, self.dag_model_settings.get("max_input_tokens", 12000)
+                    task,
+                    context_manager=getattr(self, "_context_store", None),
                 )
             runner = DagTaskRunner(
                 model_settings=self.dag_model_settings,
-                tools=self.tools,
+                tools=self._raw_tools,
                 context=self._dag_context,
                 scope_description=lambda: self._json({
                     "active_root": bool(self._scope()),
@@ -633,8 +535,12 @@ class ToolOperator:
                     "ok": False, "flag": "REPOSITORY_NOT_READY",
                     "message": "请先选择并获取仓库分支。",
                 })
+            normalized = [
+                item.model_dump() if isinstance(item, BaseModel) else item
+                for item in questions
+            ]
             valid = [
-                dict(item) for item in questions
+                dict(item) for item in normalized
                 if isinstance(item, dict)
                 and str(item.get("Question") or item.get("question") or "").strip()
             ]

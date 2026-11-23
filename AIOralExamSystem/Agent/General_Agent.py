@@ -37,11 +37,7 @@ class GeneralAgent(BaseAgent):
         if not user_prompt:
             raise ValueError("user_prompt is required")
 
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        return await self.agent.ainvoke({"messages": messages})
+        return await self.ainvoke_prompt(user_prompt, system_prompt=system_prompt)
 
     def message_to_text(self, response: Any) -> str:
         if isinstance(response, dict):

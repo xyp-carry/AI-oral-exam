@@ -231,6 +231,8 @@ def _create_exam_questions_table(cursor) -> None:
             followup_order INT NOT NULL DEFAULT 0,
             chain_depth INT NOT NULL DEFAULT 0,
             relation VARCHAR(32) DEFAULT NULL,
+            question_reason TEXT DEFAULT NULL,
+            answer_duration_seconds DOUBLE DEFAULT NULL,
             question_evaluation_json JSON DEFAULT NULL,
             question_evaluation_status VARCHAR(32) DEFAULT NULL,
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1251,6 +1253,8 @@ def _ensure_exam_questions_chain_fields(cursor) -> None:
         ("followup_order", "INT NOT NULL DEFAULT 0"),
         ("chain_depth", "INT NOT NULL DEFAULT 0"),
         ("relation", "VARCHAR(32) DEFAULT NULL"),
+        ("question_reason", "TEXT DEFAULT NULL"),
+        ("answer_duration_seconds", "DOUBLE DEFAULT NULL"),
         ("question_evaluation_json", "JSON DEFAULT NULL"),
         ("question_evaluation_status", "VARCHAR(32) DEFAULT NULL"),
     )

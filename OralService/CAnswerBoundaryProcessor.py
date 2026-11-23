@@ -27,6 +27,7 @@ class CAnswerEventFrame(ControlFrame, UninterruptibleFrame):
     reason: str = ""
     error: str = ""
     idle_timeout_secs: float = 0.0
+    answer_duration_seconds: Optional[float] = None
     ack: Optional[asyncio.Future] = field(default=None, repr=False, compare=False)
 
 
@@ -133,7 +134,7 @@ class CAnswerBoundaryProcessor(FrameProcessor):
         if event_type == "stt_segment_complete":
             await self.handle_stt_segment_complete()
             return True
-        if event_type in {"user-stt", "answer_chunk", "answer_text", "user-text"}:
+        if event_type in {"user-stt", "answer_chunk", "user-text"}:
             text = str(data.get("text") or message.get("text") or "")
             source = "voice_message" if event_type == "user-stt" else "message"
             await self.receive_answer_delta(text, source=source)
@@ -236,6 +237,8 @@ class CAnswerBoundaryProcessor(FrameProcessor):
                 kind="error", question_id=self.current_question_id, error="ANSWER_TEXT_REQUIRED"
             ))
             return
+        if text:
+            await self.send_ready_answer_chunk_locked(force=True, reason=reason)
         self.answer_buffer = ""
         self.answer_finished = True
         self.answer_finish_confirming = False
@@ -248,12 +251,18 @@ class CAnswerBoundaryProcessor(FrameProcessor):
             )
             answer_log = (self.current_question_id, source_label, self.answer_full_text.strip())
             self.answer_logged = True
+        answer_duration_seconds = (
+            max(0.0, monotonic() - self.answer_started_at)
+            if self.answer_started_at else 0.0
+        )
         await self.emit(CAnswerEventFrame(
-            kind="answer_end", question_id=self.current_question_id, text=text, reason=reason
+            kind="answer_end", question_id=self.current_question_id, text="",
+            reason=reason, answer_duration_seconds=answer_duration_seconds,
         ))
         if answer_log is not None:
             logger.info("本轮问题回答完整文字 ({}，{}): {}", *answer_log)
 
+    # 重置回答空闲定时器
     def reset_answer_idle_timer(self) -> None:
         self.cancel_answer_idle_timer()
         if not self.active or self.answer_finished or not self.has_answer_text or self.answer_finish_confirming:
@@ -262,11 +271,12 @@ class CAnswerBoundaryProcessor(FrameProcessor):
             self.finish_answer_after_idle(self.current_question_id, self.generation)
         )
 
+    # 取消回答空闲定时器
     def cancel_answer_idle_timer(self) -> None:
-        task = self.answer_idle_task
+        if (self.answer_idle_task and not self.answer_idle_task.done()
+                and self.answer_idle_task is not asyncio.current_task()):
+            self.answer_idle_task.cancel()
         self.answer_idle_task = None
-        if task and not task.done() and task is not asyncio.current_task():
-            task.cancel()
 
     async def finish_answer_after_idle(self, question_id: str, generation: int) -> None:
         try:

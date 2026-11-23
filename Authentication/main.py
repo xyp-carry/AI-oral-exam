@@ -6,7 +6,6 @@ FastAPI 主应用：用户注册、登录、状态管理 API。
 """
 
 import asyncio
-import os
 from contextlib import suppress
 
 from fastapi import FastAPI, Depends, HTTPException, status, Request, Response
@@ -62,9 +61,6 @@ def auth(app, args):
     @app.on_event("startup")
     async def startup_event():
         db.init_tables()
-        admin_username = os.getenv("ADMIN_USERNAME", "admin").strip()
-        if db.ensure_admin_user(admin_username, os.getenv("ADMIN_PASSWORD"), hash_password):
-            print(f"[DB] 已创建管理员账户: {admin_username}")
         app.state.teacher_code_rotation_task = asyncio.create_task(
             teacher_code_store.rotate_forever()
         )

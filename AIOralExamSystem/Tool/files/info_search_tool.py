@@ -5,21 +5,25 @@ import shlex
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from AIOralExamSystem.Tool.base_tool import BaseTool
+from AIOralExamSystem.Tool.files.project_fs import (
+    PROJECT_ROOT, MAX_ANALYSIS_CONTENT_FILE_BYTES, FileToolError, ProjectFiles,
+)
 
 
 MAX_STDOUT_BYTES = 2 * 1024 * 1024
 
 NEXT_ACTIONS = {
-    "FILE_NOT_FOUND": ["search_similar_file", "list_parent_folder", "retry_with_relative_path"],
+    "FILE_NOT_FOUND": ["search_similar_file", "list_parent_folder", "retry_with_absolute_path"],
     "PATH_OUTSIDE_SCOPE": ["retry_inside_scope_root", "search_by_filename"],
     "PATH_OUTSIDE_ALLOWED_SCOPE": ["retry_inside_allowed_scope", "search_by_filename"],
     "SCOPE_NOT_FOUND": ["retry_with_allowed_scope", "list_available_scope"],
     "FILE_DECODE_FAILED": ["search_filename_only", "skip_binary_file"],
+    "CONTENT_ACCESS_BLOCKED": ["use_tree", "use_file_info", "cite_filename"],
     "TIMEOUT": ["narrow_scope_path", "add_file_globs", "reduce_max_matches"],
     "SEARCH_FAILED": ["narrow_scope_path", "retry_plain_query"],
     "INVALID_INPUT": ["retry_with_non_empty_query_or_file_path"],
@@ -29,39 +33,39 @@ NON_RECOVERABLE_ERRORS = {"INFO_SEARCH_TOOL_FAILED"}
 
 
 class InfoSearchToolInput(BaseModel):
-    query: str = Field(description="要搜索的字段或文本。")
+    scope_path: str = Field(min_length=1, description="搜索文件或目录的完整绝对路径，须位于授权范围内。")
+    query: str = Field(min_length=1, description="要搜索的字段或文本。")
     file_globs: list[str] = Field(default_factory=list, description="可选的文件匹配规则，例如 *.py 或 *.md。")
     case_sensitive: bool = Field(default=False, description="是否区分大小写。")
     regex: bool = Field(default=False, description="是否将 query 作为正则表达式处理。")
-    context_lines: int = Field(default=0, description="每个匹配项附带的上下文行数，范围为 0–5。")
-    max_matches: int = Field(default=200, description="最多返回的匹配数量，范围为 1–1000。")
+    context_lines: int = Field(default=0, ge=0, le=5, description="每个匹配项附带的上下文行数，范围为 0–5。")
+    max_matches: int = Field(default=200, ge=1, le=1000, description="最多返回的匹配数量，范围为 1–1000。")
 
 
 class ScopedInfoSearchToolInput(InfoSearchToolInput):
-    scope_path: str = Field(default=".", description="搜索范围；只能在工具绑定的允许目录内进一步缩小范围。")
+    scope_path: str = Field(min_length=1, description="搜索文件或目录的完整绝对路径，须位于授权范围内。")
     query: str = Field(default="", description="要搜索的字段或文本。")
     shell_command: Optional[str] = Field(
         default=None,
         description="可选的只读搜索命令，只允许 rg 或 grep，禁止写入、删除和更新操作。",
     )
-    timeout_seconds: int = Field(default=10, description="搜索命令超时时间，范围为 1–30 秒。")
+    timeout_seconds: int = Field(default=10, ge=1, le=30, description="搜索命令超时时间，范围为 1–30 秒。")
 
 
 class FileReadToolInput(BaseModel):
-    file_path: str = Field(description="要读取的文件路径，必须位于工具绑定的允许范围内。")
-    start_line: Optional[int] = Field(default=None, description="可选的起始行号，从 1 开始。")
-    end_line: Optional[int] = Field(default=None, description="可选的结束行号。")
-    max_bytes: int = Field(default=200_000, description="最多返回的 UTF-8 字节数，范围为 1KB–1MB。")
+    file_path: str = Field(min_length=1, description="要读取文件的完整绝对路径，须位于授权范围内。")
+    start_line: Optional[int] = Field(default=None, ge=1, description="可选的起始行号，从 1 开始。")
+    end_line: Optional[int] = Field(default=None, ge=1, description="可选的结束行号。")
+    max_bytes: int = Field(default=200_000, ge=1024, le=1024 * 1024, description="最多返回的 UTF-8 字节数，范围为 1KB–1MB。")
 
 
 class ScopedFileReadToolInput(FileReadToolInput):
-    scope_path: str = Field(default=".", description="读取范围；只能在工具绑定的允许目录内进一步缩小范围。")
-    file_path: str = Field(default="", description="要读取的文件路径，必须位于 scope_path 和工具绑定的允许范围内。")
+    scope_path: str = Field(min_length=1, description="读取范围的完整绝对路径，须位于授权范围内。")
 
 
 InfoSearchDescription = (
     "仅在工程绑定的允许范围 {allowed_scope} 内执行只读文本搜索。"
-    "使用 query 和 file_globs 定位材料。"
+    "scope_path 使用完整绝对路径；使用 query 和 file_globs 定位材料。"
 )
 ScopedInfoSearchDescription = (
     InfoSearchDescription
@@ -71,7 +75,8 @@ ScopedInfoSearchDescription = (
 
 FileReadDescription = (
     "仅在工程绑定的允许范围 {allowed_scope} 内读取文件或指定行区间。"
-    "file_path 必须位于绑定范围内，不执行写入操作。"
+    "file_path 使用完整绝对路径且必须位于绑定范围内，不执行写入操作。"
+    "超过8MiB及压缩包、可执行文件等特殊文件只允许查看名称和元信息。"
 )
 ScopedFileReadDescription = (
     FileReadDescription
@@ -81,12 +86,37 @@ ScopedFileReadDescription = (
 class _InfoSearchToolBase(BaseTool):
     """搜索和读取工具共用的绑定范围、安全校验和结果处理逻辑。"""
 
-    def __init__(self, name: str, allowed_scope: str | Path):
-        super().__init__(name)
-        scope = Path(allowed_scope).expanduser().resolve(strict=False)
-        if not scope.exists() or not (scope.is_dir() or scope.is_file()):
-            raise ValueError(f"allowed_scope must be an existing file or directory: {scope}")
-        self.allowed_scope = scope
+    def __init__(
+        self,
+        name: str,
+        allowed_scope: str | Path | Callable[[], Path | None],
+        *,
+        args_schema: type[BaseModel] | None = None,
+    ):
+        super().__init__(name, args_schema=args_schema)
+        self._scope_provider = allowed_scope if callable(allowed_scope) else None
+        self._allowed_scope = None
+        if self._scope_provider is None:
+            scope = Path(allowed_scope).expanduser().resolve(strict=False)
+            if not scope.exists() or not (scope.is_dir() or scope.is_file()):
+                raise ValueError(f"allowed_scope must be an existing file or directory: {scope}")
+            self._allowed_scope = scope
+
+    def _current_allowed_scope(self) -> Path | None:
+        if self._scope_provider is None:
+            return self._allowed_scope
+        scope = self._scope_provider()
+        if scope is None:
+            return None
+        path = Path(scope).expanduser().resolve(strict=False)
+        return path if path.exists() and (path.is_dir() or path.is_file()) else None
+
+    @property
+    def allowed_scope(self) -> Path:
+        scope = self._current_allowed_scope()
+        if scope is None:
+            raise ValueError("bound allowed_scope is unavailable")
+        return scope
 
     def _inside_allowed_scope(self, path: Path) -> bool:
         if self.allowed_scope.is_file():
@@ -98,6 +128,10 @@ class _InfoSearchToolBase(BaseTool):
         return True
 
     def _resolve_scope(self, scope_path: str, read_mode: bool = False) -> tuple[Optional[Path], Optional[str]]:
+        if not str(scope_path or "").strip() or not Path(str(scope_path)).is_absolute():
+            if read_mode:
+                return None, self._json_read_error("ABSOLUTE_PATH_REQUIRED", scope_path, "scope_path must be an absolute path")
+            return None, self._json_error("ABSOLUTE_PATH_REQUIRED", scope_path, "scope_path must be an absolute path")
         scope = self._resolve_scope_path(scope_path)
         if scope is None:
             if read_mode:
@@ -115,7 +149,7 @@ class _InfoSearchToolBase(BaseTool):
 
     def _search_impl(
         self,
-        scope_path: str = ".",
+        scope_path: str,
         query: str = "",
         shell_command: Optional[str] = None,
         file_globs: Optional[list[str]] = None,
@@ -128,6 +162,11 @@ class _InfoSearchToolBase(BaseTool):
         scope, error = self._resolve_scope(scope_path)
         if error:
             return error
+        if scope.is_file() and ProjectFiles._metadata_only_kind(scope) is not None:
+            return self._json_error(
+                "CONTENT_ACCESS_BLOCKED", str(scope),
+                "Large or binary files are metadata-only; use tree or file_info and cite the filename.",
+            )
 
         max_matches = self._clamp_int(max_matches, 1, 1000, 200)
         timeout_seconds = self._clamp_int(timeout_seconds, 1, 30, 10)
@@ -204,7 +243,10 @@ class _InfoSearchToolBase(BaseTool):
         max_matches: int,
     ) -> list[str]:
         query = self._require_text(query, "query")
-        command = [executable, "--json", "--color", "never", "-n", "--no-heading", "--max-count", str(max_matches)]
+        command = [
+            executable, "--json", "--color", "never", "-n", "--no-heading",
+            "--max-count", str(max_matches), "--max-filesize", str(MAX_ANALYSIS_CONTENT_FILE_BYTES)
+        ]
         if not case_sensitive:
             command.append("-i")
         if not regex:
@@ -312,8 +354,9 @@ class _InfoSearchToolBase(BaseTool):
         end_line: Optional[int],
         max_bytes: int,
     ) -> str:
-        base_scope = scope if scope.is_dir() else scope.parent
-        path = self._resolve_path_against_scope(file_path, base_scope)
+        if not str(file_path or "").strip() or not Path(str(file_path)).is_absolute():
+            return self._json_read_error("ABSOLUTE_PATH_REQUIRED", file_path, "file_path must be an absolute path")
+        path = self._resolve_path_against_scope(file_path, scope)
         if path is None:
             return self._json_read_error("PATH_OUTSIDE_ALLOWED_SCOPE", file_path, "file_path escapes the bound allowed_scope")
         if scope.is_dir():
@@ -327,6 +370,11 @@ class _InfoSearchToolBase(BaseTool):
             return self._json_read_error("FILE_NOT_FOUND", str(path), "file_path does not exist")
         if not path.is_file():
             return self._json_read_error("PATH_IS_NOT_FILE", str(path), "file_path is not a file")
+        if ProjectFiles._metadata_only_kind(path) is not None:
+            return self._json_read_error(
+                "CONTENT_ACCESS_BLOCKED", str(path),
+                "Large or binary files are metadata-only; use tree or file_info and cite the filename.",
+            )
 
         try:
             text = path.read_text(encoding="utf-8")
@@ -405,8 +453,9 @@ class _InfoSearchToolBase(BaseTool):
                 )
             matches.append(
                 {
-                    "file_path": self._relative_to_allowed_scope(Path(path_text), scope) if path_text else "",
+                    "file_path": path_text,
                     "absolute_file_path": path_text,
+                    "relative_file_path": self._relative_to_allowed_scope(Path(path_text), scope) if path_text else "",
                     "line_number": data.get("line_number"),
                     "line": line_text,
                     "submatches": submatches,
@@ -428,8 +477,9 @@ class _InfoSearchToolBase(BaseTool):
                 line_number = int(line_number_text)
             matches.append(
                 {
-                    "file_path": self._relative_to_allowed_scope(Path(file_path), scope) if file_path else "",
+                    "file_path": file_path,
                     "absolute_file_path": file_path,
+                    "relative_file_path": self._relative_to_allowed_scope(Path(file_path), scope) if file_path else "",
                     "line_number": line_number,
                     "line": text,
                     "submatches": [],
@@ -496,8 +546,10 @@ class _InfoSearchToolBase(BaseTool):
                 command.insert(1, "-r")
             parser_mode = "grep"
 
-        path_tokens = self._extract_existing_path_tokens(command[1:], scope)
+        path_tokens = self._extract_existing_path_tokens(command[1:])
         for path_token in path_tokens:
+            if not Path(path_token).is_absolute():
+                return self._guard_error("ABSOLUTE_PATH_REQUIRED", raw, f"path argument must be absolute: {path_token}")
             path = self._resolve_path_against_scope(path_token, scope)
             if path is None:
                 return self._guard_error("PATH_OUTSIDE_ALLOWED_SCOPE", raw, f"path argument escapes the bound allowed_scope: {path_token}")
@@ -512,39 +564,42 @@ class _InfoSearchToolBase(BaseTool):
             command.append(str(scope))
         return {"ok": True, "command": command, "parser_mode": parser_mode}
 
-    def _extract_existing_path_tokens(self, tokens: list[str], scope: Path) -> list[str]:
+    def _extract_existing_path_tokens(self, tokens: list[str]) -> list[str]:
         result = []
         skip_next = False
-        options_with_value = {"-g", "--glob", "-e", "--regexp", "-C", "-A", "-B", "-m", "--max-count", "--context"}
-        base = scope if scope.is_dir() else scope.parent
-        for index, token in enumerate(tokens):
+        explicit_pattern = any(token in {"-e", "--regexp"} for token in tokens)
+        consumed_query = False
+        options_with_value = {"-g", "--glob", "-e", "--regexp", "-C", "-A", "-B", "-m", "--max-count", "--context", "--color"}
+        for token in tokens:
             if skip_next:
                 skip_next = False
                 continue
             if token in options_with_value:
                 skip_next = True
                 continue
-            if token.startswith("-"):
+            if token == "--" or token.startswith("-"):
                 continue
-            raw = Path(token).expanduser()
-            candidate = raw if raw.is_absolute() else base / raw
-            if candidate.exists() or (index == len(tokens) - 1 and ("/" in token or token in {".", ".."})):
-                result.append(token)
+            if not explicit_pattern and not consumed_query:
+                consumed_query = True
+                continue
+            result.append(token)
         return result
 
     def _resolve_scope_path(self, scope_path: str) -> Optional[Path]:
-        if str(scope_path or ".").strip() in {"", "."}:
-            return self.allowed_scope
-        raw_path = Path(str(scope_path)).expanduser()
-        base = self.allowed_scope if self.allowed_scope.is_dir() else self.allowed_scope.parent
-        path = (raw_path if raw_path.is_absolute() else base / raw_path).resolve()
-        return path if self._inside_allowed_scope(path) else None
+        raw_path = Path(str(scope_path))
+        if not raw_path.is_absolute():
+            return None
+        candidate = Path(os.path.abspath(str(raw_path)))
+        path = candidate.resolve()
+        return path if self._inside_allowed_scope(candidate) and self._inside_allowed_scope(path) else None
 
     def _resolve_path_against_scope(self, value: str, scope: Path) -> Optional[Path]:
-        raw_path = Path(str(value)).expanduser()
-        base = scope if scope.is_dir() else scope.parent
-        path = (raw_path if raw_path.is_absolute() else base / raw_path).resolve()
-        return path if self._inside_allowed_scope(path) else None
+        raw_path = Path(str(value))
+        if not raw_path.is_absolute():
+            return None
+        candidate = Path(os.path.abspath(str(raw_path)))
+        path = candidate.resolve()
+        return path if self._inside_allowed_scope(candidate) and self._inside_allowed_scope(path) else None
 
     def _require_safe_glob(self, glob_pattern: str) -> str:
         text = self._require_text(glob_pattern, "file_glob")
@@ -554,9 +609,6 @@ class _InfoSearchToolBase(BaseTool):
 
     def _relative_to_allowed_scope(self, path: Path, scope: Path | None = None) -> str:
         base = self.allowed_scope if self.allowed_scope.is_dir() else self.allowed_scope.parent
-        if not path.is_absolute() and scope is not None:
-            search_base = scope if scope.is_dir() else scope.parent
-            path = search_base / path
         try:
             return path.resolve().relative_to(base).as_posix()
         except (OSError, ValueError):
@@ -629,13 +681,24 @@ class _InfoSearchToolBase(BaseTool):
 class InfoSearchTool(_InfoSearchToolBase):
     """仅负责项目范围内的只读文本搜索。"""
 
-    def __init__(self, name: str, allowed_scope: str | Path):
-        super().__init__(name, allowed_scope)
-        self.description = ScopedInfoSearchDescription.format(allowed_scope=self.allowed_scope)
+    def __init__(
+        self,
+        name: str,
+        allowed_scope: str | Path | Callable[[], Path | None],
+        *,
+        args_schema: type[BaseModel] | None = None,
+    ):
+        super().__init__(name, allowed_scope, args_schema=args_schema)
+        scope_label = (
+            "当前 user_id/course_id/exam_id 对应的考试目录"
+            if callable(allowed_scope) else str(self.allowed_scope)
+        )
+        description = InfoSearchDescription if callable(allowed_scope) else ScopedInfoSearchDescription
+        self.description = description.format(allowed_scope=scope_label)
 
     def _run(
         self,
-        scope_path: str = ".",
+        scope_path: str,
         query: str = "",
         shell_command: Optional[str] = None,
         file_globs: Optional[list[str]] = None,
@@ -645,6 +708,11 @@ class InfoSearchTool(_InfoSearchToolBase):
         max_matches: int = 200,
         timeout_seconds: int = 10,
     ) -> str:
+        if self._current_allowed_scope() is None:
+            return json.dumps({
+                "ok": False, "flag": "FILE_ROOT_UNAVAILABLE",
+                "message": "初始文件根目录不可用。",
+            }, ensure_ascii=False)
         try:
             return self._search_impl(
                 scope_path=scope_path,
@@ -666,25 +734,55 @@ class InfoSearchTool(_InfoSearchToolBase):
 class FileReadTool(_InfoSearchToolBase):
     """仅负责项目范围内的文件或行区间读取。"""
 
-    def __init__(self, name: str, allowed_scope: str | Path):
-        super().__init__(name, allowed_scope)
-        self.description = ScopedFileReadDescription.format(allowed_scope=self.allowed_scope)
+    def __init__(
+        self,
+        name: str,
+        allowed_scope: str | Path | Callable[[], Path | None],
+        *,
+        args_schema: type[BaseModel] | None = None,
+        project_root_provider: Callable[[], Path | None] | None = None,
+    ):
+        super().__init__(name, allowed_scope, args_schema=args_schema)
+        self._project_root_provider = project_root_provider
+        scope_label = (
+            "当前 user_id/course_id/exam_id 对应的考试目录"
+            if callable(allowed_scope) else str(self.allowed_scope)
+        )
+        description = FileReadDescription if callable(allowed_scope) else ScopedFileReadDescription
+        self.description = description.format(allowed_scope=scope_label)
 
     def _run(
         self,
-        scope_path: str = ".",
-        file_path: str = "",
+        scope_path: str | None = None,
+        file_path: str | None = None,
         start_line: Optional[int] = None,
         end_line: Optional[int] = None,
         max_bytes: int = 200_000,
     ) -> str:
+        allowed_scope = self._current_allowed_scope()
+        if allowed_scope is None:
+            return json.dumps({
+                "ok": False, "flag": "FILE_ROOT_UNAVAILABLE",
+                "message": "初始文件根目录不可用。",
+            }, ensure_ascii=False)
+        if self._project_root_provider is not None:
+            try:
+                file_path = str(ProjectFiles(
+                    root=self._project_root_provider() or PROJECT_ROOT,
+                    scope=allowed_scope,
+                ).resolve(file_path))
+            except FileToolError as exc:
+                return json.dumps({
+                    "ok": False, "flag": exc.code, "message": str(exc),
+                }, ensure_ascii=False)
+        scope_path = scope_path or str(allowed_scope)
         try:
             scope, error = self._resolve_scope(scope_path, read_mode=True)
             if error:
                 return error
             return self._read_file(
                 scope=scope,
-                file_path=file_path or str(scope),
+                file_path=file_path,
                 start_line=start_line,
                 end_line=end_line,
                 max_bytes=max_bytes,

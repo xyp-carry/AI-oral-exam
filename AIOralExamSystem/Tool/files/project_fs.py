@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 from collections import deque
 from datetime import datetime, timezone
-import fnmatch
 import json
 import os
 from pathlib import Path
@@ -14,12 +13,36 @@ import shutil
 import stat
 import subprocess
 
+from AIOralExamSystem.Tool.files.file_inspection import inspect_path
+
 
 PROJECT_ROOT = Path("/root/AI-Oral-exam").resolve()
 MAX_READ_BYTES = 1024 * 1024
+MAX_ANALYSIS_CONTENT_FILE_BYTES = 8 * 1024 * 1024
 MAX_LINES = 1000
-MAX_ENTRIES = 5000
+TREE_PAGE_SIZE = 100
 MAX_SEARCH_OUTPUT_BYTES = 2 * 1024 * 1024
+
+_CODE_FILE_SUFFIXES = frozenset({
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".py", ".rs", ".go", ".java",
+    ".js", ".jsx", ".ts", ".tsx", ".vue", ".html", ".css", ".sh", ".bat", ".ps1", ".cmake", ".sql",
+})
+_CODE_FILE_NAMES = frozenset({"makefile", "kconfig", "cmakelists.txt", "dockerfile"})
+_TEXT_FILE_SUFFIXES = frozenset({
+    ".md", ".markdown", ".txt", ".rst", ".log", ".csv", ".tsv", ".json", ".jsonl",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".env",
+})
+_TEXT_FILE_NAMES = frozenset({"readme", "license", ".gitignore", ".gitattributes", ".gitmodules", ".editorconfig"})
+_METADATA_ONLY_SUFFIXES = frozenset({
+    ".7z", ".a", ".apk", ".bin", ".bz2", ".class", ".deb", ".dll",
+    ".dtb", ".elf", ".exe", ".gz", ".img", ".iso", ".jar",
+    ".o", ".pyc", ".rar", ".rpm", ".so", ".tar", ".tbz",
+    ".tgz", ".txz", ".wasm", ".xz", ".zip", ".zst",
+})
+_BINARY_SIGNATURES = (
+    b"\x7fELF", b"MZ", b"PK\x03\x04", b"\x1f\x8b", b"7z\xbc\xaf\x27\x1c",
+    b"Rar!", b"\xfd7zXZ\x00", b"BZh", b"\x28\xb5\x2f\xfd", b"\x00asm",
+)
 
 
 class FileToolError(Exception):
@@ -50,17 +73,16 @@ class ProjectFiles:
     def resolve(self, path: str) -> Path:
         if not str(path or "").strip():
             raise FileToolError("PATH_REQUIRED", "path is required")
-        raw = Path(str(path)).expanduser()
-        candidate = Path(os.path.abspath(str(raw if raw.is_absolute() else self.scope / raw)))
+        raw = Path(str(path))
+        if not raw.is_absolute():
+            raise FileToolError("ABSOLUTE_PATH_REQUIRED", "path must be an absolute path")
+        candidate = Path(os.path.abspath(str(raw)))
         resolved = candidate.resolve(strict=False)
         if not self._inside(candidate, self.root) or not self._inside(resolved, self.root):
             raise FileToolError("PATH_OUTSIDE_PROJECT", "path escapes project root")
         if not self._inside(candidate, self.scope) or not self._inside(resolved, self.scope):
             raise FileToolError("PATH_OUTSIDE_SCOPE", "path escapes allowed scope")
         return candidate
-
-    def relative(self, path: Path) -> str:
-        return path.relative_to(self.root).as_posix()
 
     def _file(self, path: str) -> Path:
         target = self.resolve(path)
@@ -88,11 +110,45 @@ class ProjectFiles:
             raise FileToolError("INVALID_INPUT", f"{name} must be between 1 and {maximum}")
         return number
 
+    @staticmethod
+    def _metadata_only_kind(target: Path) -> str | None:
+        if target.stat().st_size > MAX_ANALYSIS_CONTENT_FILE_BYTES:
+            return "large"
+        if target.suffix.lower() in _METADATA_ONLY_SUFFIXES or ".so." in target.name.lower():
+            return "binary"
+        with target.open("rb") as stream:
+            head = stream.read(512)
+        if head.startswith(_BINARY_SIGNATURES) or (
+            b"\x00" in head and not head.startswith((b"\xff\xfe", b"\xfe\xff"))
+        ):
+            return "binary"
+        return None
+
+    def _require_content_access(self, target: Path) -> None:
+        if self._metadata_only_kind(target) is not None:
+            raise FileToolError(
+                "CONTENT_ACCESS_BLOCKED",
+                "Large or binary files are metadata-only; use tree or file_info and cite the filename.",
+            )
+
+    def inspect_file(self, path: str) -> dict:
+        """Return bounded samples and structural facts inside the allowed scope."""
+        target = self._file(path)
+        kind = self._metadata_only_kind(target)
+        if kind is not None:
+            return {
+                "path": str(target), "size_bytes": target.stat().st_size,
+                "kind": kind, "recommended_access": "metadata",
+                "note": "仅核对文件名和元信息，不读取内容；使用 tree 或 file_info。",
+            }
+        return inspect_path(target)
+
     def read_file(
         self, path: str, offset: int = 0, length: int | None = None,
         mode: str = "text",
     ) -> dict:
         target = self._file(path)
+        self._require_content_access(target)
         try:
             offset = int(offset)
         except (TypeError, ValueError) as exc:
@@ -113,7 +169,7 @@ class ProjectFiles:
             raise FileToolError("FILE_READ_FAILED", str(exc)) from exc
         next_offset = offset + len(chunk)
         result = {
-            "path": self.relative(target),
+            "path": str(target),
             "mode": mode,
             "offset": offset,
             "bytes_read": len(chunk),
@@ -137,6 +193,7 @@ class ProjectFiles:
 
     def read_lines(self, path: str, start_line: int = 1, end_line: int | None = None) -> dict:
         target = self._file(path)
+        self._require_content_access(target)
         start_line = self._positive(start_line, "start_line", 2**63 - 1)
         if end_line is not None:
             end_line = self._positive(end_line, "end_line", 2**63 - 1)
@@ -174,7 +231,7 @@ class ProjectFiles:
             and (end_line is None or end_line > last_line)
         )
         return {
-            "path": self.relative(target),
+            "path": str(target),
             "start_line": start_line,
             "end_line": end_line,
             "total_lines": total_lines,
@@ -192,6 +249,7 @@ class ProjectFiles:
 
     def read_tail(self, path: str, n: int = 10) -> dict:
         target = self._file(path)
+        self._require_content_access(target)
         n = self._positive(n, "n", MAX_LINES)
         tail = deque(maxlen=n)
         total_lines = 0
@@ -205,7 +263,7 @@ class ProjectFiles:
         while lines and sum(len(item["text"].encode("utf-8")) for item in lines) > MAX_READ_BYTES:
             lines.pop(0)
         return {
-            "path": self.relative(target),
+            "path": str(target),
             "n": n,
             "total_lines": total_lines,
             "returned_lines": len(lines),
@@ -228,7 +286,7 @@ class ProjectFiles:
             else "other"
         )
         return {
-            "path": self.relative(target),
+            "path": str(target),
             "type": kind,
             "size": info.st_size,
             "modified_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
@@ -237,108 +295,82 @@ class ProjectFiles:
         }
 
     @staticmethod
-    def _children(path: Path) -> list[Path]:
+    def _directory_entries(path: Path) -> tuple[list[dict], dict[str, int]]:
+        entries = []
+        counts = {"directories": 0, "code_files": 0, "text_files": 0, "other_files": 0}
         try:
-            return sorted(path.iterdir(), key=lambda item: (not item.is_dir(), item.name.casefold()))
+            with os.scandir(path) as children:
+                for child in children:
+                    if child.name == ".git":
+                        continue
+                    if child.is_symlink():
+                        kind, category = "symlink", "other_files"
+                    elif child.is_dir(follow_symlinks=False):
+                        kind, category = "directory", "directories"
+                    else:
+                        name = child.name.casefold()
+                        suffix = Path(name).suffix
+                        if child.is_file(follow_symlinks=False) and (
+                            name in _CODE_FILE_NAMES or suffix in _CODE_FILE_SUFFIXES
+                        ):
+                            kind, category = "code", "code_files"
+                        elif child.is_file(follow_symlinks=False) and (
+                            name in _TEXT_FILE_NAMES or suffix in _TEXT_FILE_SUFFIXES
+                        ):
+                            kind, category = "text", "text_files"
+                        else:
+                            kind, category = "other", "other_files"
+                    entries.append({"name": child.name, "type": kind})
+                    counts[category] += 1
         except OSError as exc:
             raise FileToolError("DIRECTORY_READ_FAILED", str(exc)) from exc
+        entries.sort(key=lambda item: (item["type"] != "directory", item["name"].casefold(), item["name"]))
+        return entries, counts
 
-    def _entry(self, path: Path, base: Path) -> dict:
-        kind = "symlink" if path.is_symlink() else "directory" if path.is_dir() else "file" if path.is_file() else "other"
-        entry = {
-            "name": path.name,
-            "path": self.relative(path),
-            "relative_path": path.relative_to(base).as_posix(),
-            "type": kind,
-        }
-        if kind == "file":
-            try:
-                entry["size"] = path.stat().st_size
-            except OSError:
-                entry["size"] = None
-        return entry
-
-    def list_directory(
-        self, path: str = ".", recursive: bool = False,
-        pattern: str = "*", max_entries: int = MAX_ENTRIES,
-    ) -> dict:
-        base = self._directory(path)
-        max_entries = self._positive(max_entries, "max_entries", MAX_ENTRIES)
-        if not pattern:
-            pattern = "*"
-        entries = []
-        stack = [base]
-        truncated = False
-        while stack:
-            folder = stack.pop()
-            children = self._children(folder)
-            for child in children:
-                relative = child.relative_to(base).as_posix()
-                if fnmatch.fnmatch(child.name, pattern) or fnmatch.fnmatch(relative, pattern):
-                    if len(entries) >= max_entries:
-                        truncated = True
-                        break
-                    entries.append(self._entry(child, base))
-                if recursive and child.is_dir() and not child.is_symlink():
-                    stack.append(child)
-            if truncated:
-                break
-        return {
-            "path": self.relative(base),
-            "recursive": recursive,
-            "pattern": pattern,
-            "entries": entries,
-            "count": len(entries),
-            "truncated": truncated,
-        }
-
-    def tree(self, path: str = ".", depth: int = 2, max_entries: int = MAX_ENTRIES) -> dict:
+    def tree(self, path: str, offset: int = 0) -> dict:
+        """Show one level, with direct-child counts for each displayed folder."""
         base = self._directory(path)
         try:
-            depth = int(depth)
+            offset = int(offset)
         except (TypeError, ValueError) as exc:
-            raise FileToolError("INVALID_INPUT", "depth must be an integer") from exc
-        if not 0 <= depth <= 20:
-            raise FileToolError("INVALID_INPUT", "depth must be between 0 and 20")
-        max_entries = self._positive(max_entries, "max_entries", MAX_ENTRIES)
-        count = 0
-        truncated = False
+            raise FileToolError("INVALID_INPUT", "offset must be an integer") from exc
+        if offset < 0:
+            raise FileToolError("INVALID_INPUT", "offset must be nonnegative")
+        entries, counts = self._directory_entries(base)
+        page = entries[offset:offset + TREE_PAGE_SIZE]
+        truncated = offset + len(page) < len(entries)
 
-        def build(item: Path, level: int) -> dict | None:
-            nonlocal count, truncated
-            if count >= max_entries:
-                truncated = True
-                return None
-            count += 1
-            node = self._entry(item, base) if item != base else {
-                "name": base.name, "path": self.relative(base),
-                "relative_path": ".", "type": "directory",
-            }
-            if item.is_dir() and not item.is_symlink():
-                if level < depth:
-                    node["children"] = []
-                    for child in self._children(item):
-                        child_node = build(child, level + 1)
-                        if child_node is not None:
-                            node["children"].append(child_node)
-                        if truncated:
-                            break
-                else:
-                    node["children"] = []
-                    node["depth_limited"] = bool(self._children(item))
-            return node
+        def label(values: dict[str, int]) -> str:
+            return (f"文件夹{values['directories']}，代码{values['code_files']}，"
+                    f"文本{values['text_files']}，其他{values['other_files']}")
 
-        root_node = build(base, 0)
+        lines = [f"{base.name}/ [{label(counts)}]"]
+        types = {"code": "代码", "text": "文本", "other": "其他", "symlink": "链接，不展开"}
+        for index, entry in enumerate(page):
+            branch = "└──" if index == len(page) - 1 and not truncated else "├──"
+            name = entry["name"]
+            if entry["type"] == "directory":
+                try:
+                    child = self._directory(str(base / name))
+                    _, child_counts = self._directory_entries(child)
+                    details = label(child_counts)
+                except FileToolError as exc:
+                    details = f"统计不可用：{exc.code}"
+                lines.append(f"{branch} {name}/ [{details}]")
+            else:
+                lines.append(f"{branch} {name} [{types[entry['type']]}]")
+        if truncated:
+            lines.append(f"└── …（还有直属条目，下一页offset={offset + len(page)}）")
         return {
-            "path": self.relative(base),
-            "depth": depth,
-            "tree": root_node,
-            "total_entries": count,
+            "path": str(base), "tree": "\n".join(lines),
+            "counts": counts, "count_scope": "direct_children",
+            "count": len(page), "total_entries": len(entries), "offset": offset,
+            "next_offset": offset + len(page) if truncated else None,
             "truncated": truncated,
         }
 
     def search_files(
-        self, pattern: str, path: str = ".", regex: bool = False,
+        self, pattern: str, path: str, regex: bool = False,
         context: int = 0, case_sensitive: bool = False,
         file_globs: list[str] | None = None,
         max_matches: int = 200, timeout_seconds: int = 10,
@@ -346,6 +378,8 @@ class ProjectFiles:
         target = self.resolve(path)
         if not target.exists() or not (target.is_file() or target.is_dir()):
             raise FileToolError("PATH_NOT_FOUND", "search path does not exist")
+        if target.is_file():
+            self._require_content_access(target)
         if not str(pattern or ""):
             raise FileToolError("INVALID_INPUT", "pattern is required")
         try:
@@ -362,6 +396,7 @@ class ProjectFiles:
         executable = shutil.which("rg")
         if executable:
             command = [executable, "--json", "--color", "never", "-n", "--max-count", str(max_matches)]
+            command.extend(["--max-filesize", str(MAX_ANALYSIS_CONTENT_FILE_BYTES)])
             if not regex:
                 command.append("-F")
             if not case_sensitive:
@@ -408,7 +443,7 @@ class ProjectFiles:
         if completed.returncode not in (0, 1):
             raise FileToolError("SEARCH_FAILED", completed.stderr[:4000].decode("utf-8", errors="replace"))
         return {
-            "path": self.relative(target),
+            "path": str(target),
             "pattern": pattern,
             "regex": regex,
             "context": context,
@@ -438,7 +473,7 @@ class ProjectFiles:
             file_lines[number] = line_text
             if event["type"] == "match" and len(matches) < max_matches:
                 matches.append({
-                    "file_path": self.relative(Path(filename)),
+                    "file_path": str(Path(filename)),
                     "line_number": number,
                     "line": line_text,
                     "submatches": [
@@ -473,7 +508,7 @@ class ProjectFiles:
             lines_by_file.setdefault(filename, {})[number] = line
             if separator == ":" and len(matches) < max_matches:
                 matches.append({
-                    "file_path": self.relative(Path(filename)),
+                    "file_path": str(Path(filename)),
                     "line_number": number,
                     "line": line,
                     "submatches": [],

@@ -1,5 +1,4 @@
 import asyncio
-import math
 from html import escape
 from typing import Any, Dict, Mapping, Optional
 
@@ -21,7 +20,6 @@ from AIOralExamSystem.Exam.Examdata import (
     get_exam_session_by_exam_id,
     get_exam_item_by_id,
     list_ai_preset_questions_by_exam_item_and_user,
-    list_preset_questions_by_exam_item,
 )
 from AIOralExamSystem.Exam.QAmanager import QAmanager
 from AIOralExamSystem.Graph.ExamC import ExamCFlow
@@ -35,19 +33,17 @@ from OralService.CAnswerBoundaryProcessor import CAnswerEventFrame
 class InterviewServiceC(FrameProcessor):
     """Run the C-mode exam session and publish its output."""
 
+    MODE = "C"
+
     SENTENCE_END_MARKS = ("。", ".")
 
     def __init__(
         self,
         exam_id: Optional[str] = None,
         startup_error: Optional[Dict[str, object]] = None,
-        mode: str = "C",
-        **_: Any,
     ):
         super().__init__()
-        if mode not in {"B", "C"}:
-            raise ValueError("EXAM_MODE_INVALID")
-        self.mode = mode
+        self.mode = self.MODE
         self.exam_id = str(exam_id or "").strip()
         self.startup_error = startup_error
         self.exam_graph_init_lock = asyncio.Lock()
@@ -132,6 +128,7 @@ class InterviewServiceC(FrameProcessor):
                 "question_id": frame.question_id,
                 "text": frame.text,
                 "reason": frame.reason,
+                "answer_duration_seconds": frame.answer_duration_seconds,
             })
         elif frame.kind == "confirmation_required":
             await self.push_exam_event({
@@ -172,71 +169,9 @@ class InterviewServiceC(FrameProcessor):
                     terminal = "finished" if saved_review["review"].get("status") == "finished" else "closed"
                     await self.handle_exam_event({"type": terminal, "exam_id": self.exam_id})
                     return
-                if self.mode == "B":
-                    root_questions = await list_preset_questions_by_exam_item(
-                        course_id,
-                        exam_item_id,
-                    )
-                    for question in root_questions:
-                        try:
-                            score = float(question.get("score") or 0)
-                        except (TypeError, ValueError) as exc:
-                            raise RuntimeError("B_MODE_PRESET_QUESTION_INVALID") from exc
-                        if (
-                            not str(question.get("question_dimension") or "").strip()
-                            or not str(question.get("question_content") or "").strip()
-                            or not str(question.get("standard_answer") or "").strip()
-                            or not math.isfinite(score) or score <= 0
-                        ):
-                            raise RuntimeError("B_MODE_PRESET_QUESTION_INVALID")
-                else:
-                    root_questions = await list_ai_preset_questions_by_exam_item_and_user(
-                        course_id,
-                        exam_item_id,
-                        user_id,
-                    )
-                    if not root_questions:
-                        root_questions = await list_preset_questions_by_exam_item(
-                            course_id,
-                            exam_item_id,
-                            user_id=user_id,
-                        )
-                if not root_questions:
-                    raise RuntimeError(f"{self.mode}_MODE_PRESET_QUESTIONS_REQUIRED")
-                exam_item = await get_exam_item_by_id(exam_item_id)
-                if not exam_item:
-                    raise RuntimeError("EXAM_ITEM_NOT_FOUND")
-                max_probe_turns = (
-                    2 if self.mode == "B" else await initialize_c_score_limits(
-                        self.exam_id, user_id, int(exam_item.get("c_max_probe_turns") or 2),
-                        len(root_questions),
-                    )
+                flow, self.final_review_service = await self.build_exam_flow(
+                    course_id, exam_item_id, user_id
                 )
-                judge_config = await get_exam_judge_config_by_exam_id(self.exam_id)
-                model_settings = self.extract_model_settings(judge_config, self.mode)
-                review_settings = (
-                    self.extract_role_model_settings(judge_config, "main_judger")
-                    if self.mode == "B" else model_settings
-                )
-                if not model_settings.get("model_name") or not review_settings.get("model_name"):
-                    raise RuntimeError(f"{self.mode}_MODE_MODEL_CONFIG_REQUIRED")
-                self.final_review_service = CFinalReviewService(review_settings, mode=self.mode)
-                if self.mode == "B":
-                    from AIOralExamSystem.Graph.ExamB import ExamBFlow
-
-                    flow_class = ExamBFlow
-                else:
-                    flow_class = ExamCFlow
-                flow_kwargs = dict(
-                    model_settings=model_settings,
-                    exam_id=self.exam_id,
-                    user_id=user_id,
-                    exam_item_id=exam_item_id,
-                    max_probe_turns=max_probe_turns,
-                )
-                if self.mode == "B":
-                    flow_kwargs["mode"] = "B"
-                flow = flow_class(QAmanager(root_questions), **flow_kwargs)
                 self.exam_graph = ExamMessageSession(flow=flow, exam_id=self.exam_id)
                 await self.exam_graph.start()
                 self.exam_output_task = asyncio.create_task(self.consume_exam_output())
@@ -254,6 +189,32 @@ class InterviewServiceC(FrameProcessor):
                 message = f"{self.mode}模式口试启动失败，请联系老师或稍后重试。"
                 await self.speak_exam_text(message)
                 await self.push_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+
+    async def build_exam_flow(
+        self, course_id: str, exam_item_id: str, user_id: str,
+    ):
+        root_questions = await list_ai_preset_questions_by_exam_item_and_user(
+            course_id, exam_item_id, user_id,
+        )
+        exam_item = await get_exam_item_by_id(exam_item_id)
+        max_probe_turns = await initialize_c_score_limits(
+            self.exam_id, user_id, int(exam_item.get("c_max_probe_turns") or 2),
+            len(root_questions),
+        )
+        judge_config = await get_exam_judge_config_by_exam_id(self.exam_id)
+        model_settings = self.extract_model_settings(judge_config)
+        if not model_settings.get("model_name"):
+            raise RuntimeError("C_MODE_MODEL_CONFIG_REQUIRED")
+        manager = QAmanager(root_questions, exam_id=self.exam_id)
+        flow = ExamCFlow(
+            manager, model_settings=model_settings, exam_id=self.exam_id,
+            user_id=user_id, exam_item_id=exam_item_id,
+            max_probe_turns=max_probe_turns,
+        )
+        review_service = CFinalReviewService(
+            model_settings, mode="C", qa_manager=manager,
+        )
+        return flow, review_service
 
     async def consume_exam_output(self) -> None:
         try:
@@ -385,7 +346,7 @@ class InterviewServiceC(FrameProcessor):
             "closed": ("type", "exam_completed", "exam_id"),
         }
         private_fields = {"result", "judgement", "probe_score", "probe_score_history", "score_delta",
-                          "selection_reason", "followup_kind", "candidate_label", "generation_focus",
+                          "selection_reason", "followup_kind", "generation_focus",
                           "answer_signals", "exam_record_path", "html", "review"}
         public = {key: event[key] for key in fields.get(event_type, event.keys())
                   if key in event and key not in private_fields}
@@ -644,16 +605,10 @@ class InterviewServiceC(FrameProcessor):
         self.exam_graph = None
 
     @staticmethod
-    def extract_model_settings(judge_config: Any, mode: str = "C") -> Dict[str, Any]:
-        if mode == "B":
-            if isinstance(judge_config, Mapping):
-                scorers = judge_config.get("scorers")
-                if isinstance(scorers, list) and scorers:
-                    return InterviewServiceC.extract_role_model_settings(
-                        {"scorer": scorers[0]}, "scorer"
-                    )
-            return {}
-        return InterviewServiceC.extract_role_model_settings(judge_config, "report_judger")
+    def extract_model_settings(judge_config: Any) -> Dict[str, Any]:
+        return InterviewServiceC.extract_role_model_settings(
+            judge_config, "report_judger",
+        )
 
     @staticmethod
     def extract_role_model_settings(judge_config: Any, role: str) -> Dict[str, Any]:

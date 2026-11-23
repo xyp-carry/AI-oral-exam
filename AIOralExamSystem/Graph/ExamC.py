@@ -4,779 +4,11 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
-from AIOralExamSystem.Agent.General_Agent import GeneralAgent
+from AIOralExamSystem.Agent.CAnswerJudgementAgent import CAnswerJudgementRunner
+from AIOralExamSystem.Agent.CFollowupQuestionAgent import CFollowupQuestionRunner
+from AIOralExamSystem.Agent.CQuestionEvaluationAgent import CQuestionEvaluationRunner
 from AIOralExamSystem.Exam.QAmanager import QAmanager
-from AIOralExamSystem.Graph.ExamA import parse_agent_json, question_value
-
-
-class CExamRecordStore:
-    """Keep a compact JSON record of one C-mode follow-up exam."""
-
-    def __init__(
-        self,
-        exam_id: str = "",
-        user_id: str = "",
-        exam_item_id: str = "",
-        output_dir: Optional[Path] = None,
-    ):
-        self.exam_id = str(exam_id or "")
-        self.user_id = str(user_id or "")
-        self.exam_item_id = str(exam_item_id or "")
-        self.status = "running"
-        self.final_review: Dict[str, Any] = {}
-        self.records: List[Dict[str, Any]] = []
-        self._record_index: Dict[str, int] = {}
-        repo_root = Path(__file__).resolve().parents[2]
-        self.output_dir = Path(output_dir or repo_root / "exam_records" / "c_mode")
-        self.output_path = self.output_dir / f"{self._safe_name(self.exam_id or 'unknown')}.json"
-
-    def start_question(
-        self,
-        question: Mapping[str, Any],
-        probe_turn_count: int = 0,
-        source_generation: Optional[Mapping[str, Any]] = None,
-    ) -> None:
-        question_id = self._question_id(question)
-        if not question_id:
-            return
-        existing = self._find_record(question_id)
-        if existing is not None:
-            existing["question"] = self._question_summary(question)
-            self.save()
-            return
-        record = {
-            "_question_id": question_id,
-            "question": self._question_summary(question),
-            "pre_generated_questions": [],
-            "answer_fragments": [],
-            "next_question": {},
-        }
-        self._record_index[question_id] = len(self.records)
-        self.records.append(record)
-        self.save()
-
-    def update_answer(self, question_id: str, answer: Mapping[str, Any]) -> None:
-        return
-
-    def append_judgement(self, question_id: str, judgement: Mapping[str, Any]) -> None:
-        record = self._find_record(question_id)
-        if record is None:
-            return
-        result = judgement.get("result") if isinstance(judgement, Mapping) else {}
-        if not isinstance(result, Mapping):
-            result = {}
-        payload = judgement.get("payload") if isinstance(judgement, Mapping) else {}
-        if not isinstance(payload, Mapping):
-            payload = {}
-        fragment = {
-            "text": str(payload.get("input_text") or ""),
-            "fixed_text": str(result.get("fixed_text") or result.get("corrected_text") or ""),
-            "has_error": self._truthy(result.get("has_fundamental_error")),
-            "hit_core_point": self._truthy(result.get("has_core_point")),
-            "matched_core_points": self._text_list(result.get("matched_core_points")),
-        }
-        record.setdefault("answer_fragments", []).append(fragment)
-        self.save()
-
-    def mark_generation_started(self, source_question_id: str, meta: Mapping[str, Any]) -> None:
-        self._upsert_generation(source_question_id, meta, {})
-
-    def mark_generation_finished(self, source_question_id: str, generation: Mapping[str, Any]) -> None:
-        self._upsert_generation(
-            source_question_id,
-            generation,
-            {"question": self._question_summary(generation.get("question") or {})},
-        )
-
-    def mark_generation_selected(
-        self,
-        source_question_id: str,
-        generation_id: str,
-        next_question: Mapping[str, Any],
-    ) -> None:
-        record = self._find_record(source_question_id)
-        if record is None:
-            return
-        record["next_question"] = self._question_summary(next_question)
-        self.save()
-
-    def mark_question_completed(self, question_id: str, reason: str = "") -> None:
-        return
-
-    def finish_exam(
-        self,
-        status: str = "finished",
-        reason: str = "",
-        probe: Optional[Mapping[str, Any]] = None,
-        final_review: Optional[Mapping[str, Any]] = None,
-    ) -> None:
-        self.status = str(status or "finished")
-        if final_review:
-            self.final_review = deepcopy(dict(final_review))
-        self.save()
-
-    def snapshot(self) -> Dict[str, Any]:
-        return {
-            "exam_id": self.exam_id,
-            "exam_item_id": self.exam_item_id,
-            "user_id": self.user_id,
-            "mode": "C",
-            "status": self.status,
-            "final_review": deepcopy(self.final_review),
-            "records": [self._public_record(record) for record in self.records],
-        }
-
-    def save(self) -> None:
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.snapshot(), ensure_ascii=False, indent=2, default=str)
-        tmp_path = self.output_path.with_suffix(self.output_path.suffix + ".tmp")
-        tmp_path.write_text(payload, encoding="utf-8")
-        tmp_path.replace(self.output_path)
-
-    def _upsert_generation(
-        self,
-        source_question_id: str,
-        generation: Mapping[str, Any],
-        updates: Mapping[str, Any],
-    ) -> None:
-        record = self._find_record(source_question_id)
-        if record is None:
-            return
-        generation_id = str(generation.get("generation_id") or "")
-        if not generation_id:
-            return
-        generated_questions = record.setdefault("pre_generated_questions", [])
-        target = None
-        for existing in generated_questions:
-            if str(existing.get("_generation_id") or "") == generation_id:
-                target = existing
-                break
-        if target is None:
-            target = {"_generation_id": generation_id, "question": {}}
-            generated_questions.append(target)
-        target.update(deepcopy(dict(updates or {})))
-        self.save()
-
-    def _find_record(self, question_id: str) -> Optional[Dict[str, Any]]:
-        index = self._record_index.get(str(question_id or ""))
-        if index is None or index < 0 or index >= len(self.records):
-            return None
-        return self.records[index]
-
-    def _public_record(self, record: Mapping[str, Any]) -> Dict[str, Any]:
-        pre_generated_questions = []
-        for item in record.get("pre_generated_questions") or []:
-            if not isinstance(item, Mapping):
-                continue
-            question = item.get("question") if isinstance(item.get("question"), Mapping) else {}
-            if question.get("question_content") or question.get("standard_answer"):
-                pre_generated_questions.append(deepcopy(dict(question)))
-        public = {
-            "question": deepcopy(dict(record.get("question") or {})),
-            "pre_generated_questions": pre_generated_questions,
-            "answer_fragments": deepcopy(list(record.get("answer_fragments") or [])),
-            "next_question": deepcopy(dict(record.get("next_question") or {})),
-        }
-        if not public["next_question"]:
-            public.pop("next_question")
-        return public
-
-    @staticmethod
-    def _question_id(question: Any) -> str:
-        if not isinstance(question, Mapping):
-            return ""
-        return str(question.get("question_id") or "")
-
-    @staticmethod
-    def _question_summary(question: Any) -> Dict[str, Any]:
-        if not isinstance(question, Mapping):
-            return {}
-        return {
-            "question_content": question_value(
-                question,
-                ("question_content", "content", "question", "text"),
-            ),
-            "standard_answer": question_value(
-                question,
-                ("standard_answer", "reference_answer", "answer_key", "correct_answer"),
-            ),
-        }
-
-    @staticmethod
-    def _safe_name(value: str) -> str:
-        safe = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in value)
-        return safe.strip("_") or "unknown"
-
-    @staticmethod
-    def _truthy(value: Any) -> bool:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, (int, float)):
-            return value != 0
-        return str(value or "").strip().lower() in {"1", "true", "yes", "y"}
-
-    @staticmethod
-    def _text_list(value: Any) -> List[str]:
-        if isinstance(value, list):
-            return [str(item).strip() for item in value if str(item).strip()]
-        text = str(value or "").strip()
-        return [text] if text else []
-
-
-class CAnswerJudgementRunner:
-    """Judge one immutable version of a C-mode answer input."""
-
-    RESULT_KEYS = {
-        "fixed_text",
-        "corrected_text",
-        "has_core_point",
-        "core_point_focus",
-        "matched_core_points",
-        "has_fundamental_error",
-        "fundamental_error_points",
-        "answer_status",
-        "reason",
-        "confidence",
-    }
-
-    def __init__(
-        self,
-        answer_judger: Optional[Any] = None,
-        model_settings: Optional[Mapping[str, Any]] = None,
-    ):
-        self.answer_judger = answer_judger
-        self.model_settings = dict(model_settings or {})
-        self.general_agent: Optional[GeneralAgent] = None
-        if self.answer_judger is None and self.model_settings.get("model_name"):
-            self.general_agent = GeneralAgent(
-                self.model_settings,
-                thinking=True,
-                response_format=True,
-                temperature=float(self.model_settings.get("temperature", 0)),
-                name="ExamCAnswerJudgementAgent",
-            )
-
-    async def run(
-        self,
-        question: Mapping[str, Any],
-        answer: Mapping[str, Any],
-        input_text: str,
-    ) -> Dict[str, Any]:
-        payload = self.build_payload(question, answer, input_text)
-        version = int(payload.get("answer_version") or 0)
-        try:
-            response = await self._call_agent(payload)
-            if isinstance(response, Mapping) and response.get("agent_error"):
-                raise RuntimeError(str(response["agent_error"]))
-            result = self._normalize_result(response)
-            status, error = "done", ""
-        except Exception as exc:
-            result = {}
-            status, error = "error", str(exc)
-        return {
-            "type": "c_judgement_result",
-            "job_id": f"c_judge_{version:08d}",
-            "question_id": payload["question_id"],
-            "answer_version": version,
-            "finished": payload["finished"],
-            "status": status,
-            "error": error,
-            "payload": payload,
-            "result": result,
-        }
-
-    async def _call_agent(self, payload: Dict[str, Any]) -> Any:
-        system_prompt, user_prompt = self.build_prompts(payload)
-        if self.answer_judger is not None:
-            if hasattr(self.answer_judger, "execute"):
-                return await self.answer_judger.execute(system_prompt, user_prompt)
-            if hasattr(self.answer_judger, "run"):
-                return await self.answer_judger.run(payload=payload)
-            raise RuntimeError("ANSWER_JUDGER_NOT_CALLABLE")
-        if self.general_agent is None:
-            raise RuntimeError("ANSWER_JUDGER_NOT_CONFIGURED")
-        return await self.general_agent.execute(system_prompt, user_prompt)
-
-    @staticmethod
-    def build_payload(
-        question: Mapping[str, Any],
-        answer: Mapping[str, Any],
-        input_text: str,
-    ) -> Dict[str, Any]:
-        normalized_question = dict(question or {})
-        return {
-            "question_id": str(normalized_question.get("question_id") or ""),
-            "question": question_value(
-                normalized_question,
-                ("question_content", "content", "question", "text"),
-            ),
-            "standard_answer": question_value(
-                normalized_question,
-                (
-                    "standard_answer",
-                    "reference_answer",
-                    "answer_key",
-                    "correct_answer",
-                ),
-            ),
-            "input_text": str(input_text or ""),
-            "answer_version": int(answer.get("version") or 0),
-            "finished": bool(answer.get("finished")),
-        }
-
-    @staticmethod
-    def build_prompts(payload: Mapping[str, Any]) -> tuple[str, str]:
-        system_prompt = """
-你是口试回答判断 Agent。你只判断用户本次输入文本，不使用历史回答上下文，也不判断是否值得继续深挖。
-
-你只做三件事：
-1. 对 input_text 中明显由 STT 识别导致的专业名词、技术术语、英文缩写、框架名、库名、API 名称、算法名、协议名、命令名进行规范化。
-2. 判断 input_text 是否明确说出了与当前题目、standard_answer/reference_answer 匹配的正确核心观点。
-3. 判断 input_text 是否出现了与当前题目直接相关的完全错误常识、严重事实错误、严重定义错误、严重因果错误或严重技术结论错误。
-
-专业名词规范规则：
-- 只修正明显的 STT 或转写错误，例如同音误识别、大小写错误、英文术语转写错误、技术名词误拆分。
-- 可以把口语化或误识别的技术词规范为常见写法，例如“瑞艾克特”规范为“React”，“派森”规范为“Python”。
-- 不得改写用户的技术结论。
-- 不得纠正事实性错误。
-- 不得补充新信息。
-- 不得扩写答案。
-- 不得把模糊表述改成确定表述。
-- 必须保留用户原本的肯定、否定、条件、数值和因果关系。
-
-判断规则：
-- input_text 是唯一判断对象；不要根据历史上下文、上一轮追问或用户可能想表达的意思补全。
-- standard_answer/reference_answer 只作为参考标准，用来识别核心观点和严重错误。
-- 只把明确表达出来的内容算作核心观点。
-- 泛泛而谈、复述题目、无关铺垫、模糊表态都不算核心观点。
-- 只有明显错误且会误导后续回答的问题，才标记为 has_fundamental_error=true。
-- 不要判断“是否可以深挖”。
-- 不要生成追问。
-- 不要输出 missing/deepen/completion 相关结论。
-
-只返回一个 JSON 对象，不要返回 Markdown、解释或额外文本。
-JSON 字段必须包含：
-{
-  "fixed_text": "规范化后的本次输入文本",
-  "has_core_point": false,
-  "matched_core_points": [],
-  "core_point_focus": "",
-  "has_fundamental_error": false,
-  "fundamental_error_points": [],
-  "answer_status": "partial|enough|off_topic|unclear",
-  "reason": "简短判断理由",
-  "confidence": 0.0
-}
-        """.strip()
-        user_prompt = json.dumps(
-            {
-                "question_id": payload.get("question_id"),
-                "question": payload.get("question"),
-                "standard_answer": payload.get("standard_answer"),
-                "input_text": payload.get("input_text"),
-                "answer_version": payload.get("answer_version"),
-                "finished": payload.get("finished"),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        return system_prompt, user_prompt
-
-    @classmethod
-    def _normalize_result(cls, response: Any) -> Dict[str, Any]:
-        if isinstance(response, Mapping):
-            structured = response.get("structured_response")
-            if isinstance(structured, Mapping):
-                result = dict(structured)
-                return cls._with_corrected_alias(result)
-            if cls.RESULT_KEYS.intersection(response):
-                return cls._with_corrected_alias(dict(response))
-            if not any(key in response for key in ("messages", "content", "response")):
-                return cls._with_corrected_alias(dict(response))
-
-        result = parse_agent_json(response)
-        return cls._with_corrected_alias(result)
-
-    @staticmethod
-    def _with_corrected_alias(result: Dict[str, Any]) -> Dict[str, Any]:
-        fixed_text = str(
-            result.get("fixed_text")
-            or result.get("corrected_text")
-            or result.get("fixed_accumulated_answer")
-            or result.get("corrected_answer")
-            or ""
-        ).strip()
-        if fixed_text:
-            result["fixed_text"] = fixed_text
-            result["corrected_text"] = fixed_text
-        return result
-
-
-class CFollowupQuestionRunner:
-    """Generate a follow-up question for one C-mode judgement result."""
-
-    def __init__(
-        self,
-        question_generator: Optional[Any] = None,
-        model_settings: Optional[Mapping[str, Any]] = None,
-    ):
-        self.question_generator = question_generator
-        self.model_settings = dict(model_settings or {})
-        self.general_agent: Optional[GeneralAgent] = None
-        if self.question_generator is None and self.model_settings.get("model_name"):
-            self.general_agent = GeneralAgent(
-                self.model_settings,
-                thinking=True,
-                response_format=True,
-                temperature=float(self.model_settings.get("temperature", 0)),
-                name="ExamCFollowupQuestionAgent",
-            )
-
-    @property
-    def configured(self) -> bool:
-        return self.question_generator is not None or self.general_agent is not None
-
-    async def run(
-        self,
-        generation_id: str,
-        question: Mapping[str, Any],
-        answer: Mapping[str, Any],
-        judgement: Mapping[str, Any],
-        input_text: str,
-    ) -> Dict[str, Any]:
-        payload = self.build_payload(question, answer, judgement, input_text)
-        try:
-            response = await self._call_agent(payload)
-            if isinstance(response, Mapping) and response.get("agent_error"):
-                raise RuntimeError(str(response["agent_error"]))
-            result = self._normalize_result(response)
-            relation = self._relation_from(payload, result)
-            generated_question = self._normalize_question(result, relation)
-            status, error = "done", ""
-        except Exception as exc:
-            result = {}
-            generated_question = None
-            relation = str(payload.get("relation") or "deepen")
-            status, error = "error", str(exc)
-        return {
-            "type": "c_followup_question_result",
-            "generation_id": generation_id,
-            "source_question_id": payload["source_question_id"],
-            "source_answer_version": payload["answer_version"],
-            "relation": relation,
-            "status": status,
-            "error": error,
-            "payload": payload,
-            "question": generated_question,
-            "result": result,
-        }
-
-    async def _call_agent(self, payload: Dict[str, Any]) -> Any:
-        system_prompt, user_prompt = self.build_prompts(payload)
-        if self.question_generator is not None:
-            if hasattr(self.question_generator, "execute"):
-                return await self.question_generator.execute(system_prompt, user_prompt)
-            if hasattr(self.question_generator, "run"):
-                return await self.question_generator.run(payload=payload)
-            raise RuntimeError("QUESTION_GENERATOR_NOT_CALLABLE")
-        if self.general_agent is None:
-            raise RuntimeError("QUESTION_GENERATOR_NOT_CONFIGURED")
-        return await self.general_agent.execute(system_prompt, user_prompt)
-
-    @staticmethod
-    def build_payload(
-        question: Mapping[str, Any],
-        answer: Mapping[str, Any],
-        judgement: Mapping[str, Any],
-        input_text: str,
-    ) -> Dict[str, Any]:
-        normalized_question = dict(question or {})
-        result = dict(judgement.get("result") or {})
-        relation = str(result.get("relation") or "deepen").strip().lower()
-        if relation not in QAmanager.VALID_RELATIONS:
-            relation = "deepen"
-        matched_core_points = CFollowupQuestionRunner._text_list(
-            result.get("matched_core_points")
-        )
-        fundamental_error_points = CFollowupQuestionRunner._text_list(
-            result.get("fundamental_error_points")
-        )
-        generation_focus = CFollowupQuestionRunner._first_text(
-            result.get("generation_focus"),
-            result.get("core_point_focus"),
-            matched_core_points,
-            fundamental_error_points,
-            default="标准答案核心要点",
-        )
-        return {
-            "source_question_id": str(normalized_question.get("question_id") or ""),
-            "parent_question": question_value(
-                normalized_question,
-                ("question_content", "content", "question", "text"),
-            ),
-            "standard_answer": question_value(
-                normalized_question,
-                (
-                    "standard_answer",
-                    "reference_answer",
-                    "answer_key",
-                    "correct_answer",
-                ),
-            ),
-            "input_text": str(input_text or ""),
-            "fixed_text": str(
-                result.get("fixed_text")
-                or result.get("corrected_text")
-                or input_text
-                or ""
-            ),
-            "answer_version": int(answer.get("version") or 0),
-            "relation": relation,
-            "followup_kind": str(result.get("followup_kind") or ""),
-            "generation_focus": generation_focus,
-            "judgement_route": str(result.get("judgement_route") or ""),
-            "core_point_focus": str(result.get("core_point_focus") or ""),
-            "matched_core_points": matched_core_points,
-            "fundamental_error_points": fundamental_error_points,
-            "answer_status": str(result.get("answer_status") or ""),
-            "judgement": result,
-        }
-
-    @staticmethod
-    def build_prompts(payload: Mapping[str, Any]) -> tuple[str, str]:
-        system_prompt = """
-你是口试追问题目生成 Agent。你会收到当前父题、参考答案、用户本次输入、专业名词规范化后的文本、候选追问类型，以及回答判断结果。
-
-任务：生成一道可以接在当前父题之后的口试追问题。
-
-规则：
-- followup_kind=missing_core 时，生成问题A：围绕 standard_answer/reference_answer 的关键核心点提问，用于面试者没有明确说出正确核心观点的情况，不要直接泄露答案。
-- followup_kind=keyword_deepen 时，生成问题B：围绕 matched_core_points、core_point_focus 或 generation_focus 中已经命中的正确核心观点继续追问。
-- followup_kind=serious_error 时，生成问题C：围绕 fundamental_error_points 或 generation_focus 中的严重错误点提问，目标是确认用户为什么产生该错误理解。
-- 只生成一道题，不要生成多个备选。
-- 题目必须适合口试现场直接问出。
-- 不要在题目中泄露标准答案。
-
-只返回一个 JSON 对象，不要返回 Markdown、解释或额外文本。
-JSON 字段必须包含：
-{
-  "question_content": "追问题目",
-  "standard_answer": "参考答案或参考要点",
-  "relation": "deepen",
-  "reason": "为什么生成这道追问"
-}
-        """.strip()
-        user_prompt = json.dumps(
-            {
-                "parent_question": payload.get("parent_question"),
-                "standard_answer": payload.get("standard_answer"),
-                "input_text": payload.get("input_text"),
-                "fixed_text": payload.get("fixed_text"),
-                "relation": payload.get("relation"),
-                "followup_kind": payload.get("followup_kind"),
-                "generation_focus": payload.get("generation_focus"),
-                "judgement_route": payload.get("judgement_route"),
-                "core_point_focus": payload.get("core_point_focus"),
-                "matched_core_points": payload.get("matched_core_points"),
-                "fundamental_error_points": payload.get("fundamental_error_points"),
-                "answer_status": payload.get("answer_status"),
-                "judgement": payload.get("judgement"),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        return system_prompt, user_prompt
-
-    @staticmethod
-    def _text_list(value: Any) -> List[str]:
-        if isinstance(value, list):
-            return [str(item).strip() for item in value if str(item).strip()]
-        text = str(value or "").strip()
-        return [text] if text else []
-
-    @staticmethod
-    def _first_text(*values: Any, default: str = "") -> str:
-        for value in values:
-            if isinstance(value, list):
-                for item in value:
-                    text = str(item or "").strip()
-                    if text:
-                        return text
-                continue
-            text = str(value or "").strip()
-            if text:
-                return text
-        return default
-
-    @staticmethod
-    def _normalize_result(response: Any) -> Dict[str, Any]:
-        if isinstance(response, Mapping):
-            structured = response.get("structured_response")
-            if isinstance(structured, Mapping):
-                return dict(structured)
-            if not any(key in response for key in ("messages", "content", "response")):
-                return dict(response)
-        return parse_agent_json(response)
-
-    @staticmethod
-    def _normalize_question(
-        result: Mapping[str, Any],
-        relation: str,
-    ) -> Dict[str, Any]:
-        source = dict(result or {})
-        nested_question = source.get("question")
-        if isinstance(nested_question, Mapping):
-            source.update(dict(nested_question))
-        content = question_value(
-            source,
-            ("question_content", "content", "question", "text"),
-        )
-        if not content:
-            raise ValueError("FOLLOWUP_QUESTION_CONTENT_REQUIRED")
-        standard_answer = question_value(
-            source,
-            ("standard_answer", "reference_answer", "answer_key", "correct_answer"),
-        )
-        normalized_relation = str(source.get("relation") or relation).strip().lower()
-        if normalized_relation not in QAmanager.VALID_RELATIONS:
-            normalized_relation = relation
-        question = dict(source)
-        question["question_content"] = content
-        question["content"] = content
-        question["relation"] = normalized_relation
-        if standard_answer:
-            question["standard_answer"] = standard_answer
-        return question
-
-    @staticmethod
-    def _relation_from(
-        payload: Mapping[str, Any],
-        result: Mapping[str, Any],
-    ) -> str:
-        relation = str(result.get("relation") or payload.get("relation") or "deepen")
-        relation = relation.strip().lower()
-        if relation not in QAmanager.VALID_RELATIONS:
-            return "deepen"
-        return relation
-
-
-class CQuestionEvaluationRunner:
-    """Evaluate a completed C-mode answer against the question standard."""
-
-    RESULT_KEYS = {
-        "is_correct", "correctness", "coverage", "summary",
-        "missing_points", "wrong_points", "reason", "confidence",
-    }
-
-    def __init__(self, question_evaluator=None, model_settings=None):
-        self.question_evaluator = question_evaluator
-        self.model_settings = dict(model_settings or {})
-        self.general_agent = None
-        if self.question_evaluator is None and self.model_settings.get("model_name"):
-            self.general_agent = GeneralAgent(
-                self.model_settings,
-                thinking=True,
-                response_format=True,
-                temperature=float(self.model_settings.get("temperature", 0)),
-                name="ExamCQuestionEvaluationAgent",
-            )
-
-    @property
-    def configured(self):
-        return self.question_evaluator is not None or self.general_agent is not None
-
-    async def run(self, question, answer):
-        payload = self.build_payload(question, answer)
-        try:
-            response = await self._call_agent(payload)
-            if isinstance(response, Mapping) and response.get("agent_error"):
-                raise RuntimeError(str(response["agent_error"]))
-            result = self._normalize_result(response)
-            status, error = "done", ""
-        except Exception as exc:
-            result = {}
-            status, error = "error", str(exc)
-        return {
-            "type": "c_question_evaluation_result",
-            "question_id": payload["question_id"],
-            "answer_version": payload["answer_version"],
-            "status": status,
-            "error": error,
-            "payload": payload,
-            "result": result,
-        }
-
-    async def _call_agent(self, payload):
-        system_prompt, user_prompt = self.build_prompts(payload)
-        if self.question_evaluator is not None:
-            if hasattr(self.question_evaluator, "execute"):
-                return await self.question_evaluator.execute(system_prompt, user_prompt)
-            if hasattr(self.question_evaluator, "run"):
-                return await self.question_evaluator.run(payload=payload)
-            raise RuntimeError("QUESTION_EVALUATOR_NOT_CALLABLE")
-        if self.general_agent is None:
-            raise RuntimeError("QUESTION_EVALUATOR_NOT_CONFIGURED")
-        return await self.general_agent.execute(system_prompt, user_prompt)
-
-    @staticmethod
-    def build_payload(question, answer):
-        normalized_question = dict(question or {})
-        return {
-            "question_id": str(normalized_question.get("question_id") or ""),
-            "question": question_value(normalized_question, ("question_content", "content", "question", "text")),
-            "standard_answer": question_value(normalized_question, ("standard_answer", "reference_answer", "answer_key", "correct_answer")),
-            "student_answer": str(answer.get("corrected_text") or answer.get("text") or ""),
-            "answer_version": int(answer.get("version") or 0),
-            "finished": bool(answer.get("finished")),
-        }
-
-    @staticmethod
-    def build_prompts(payload):
-        system_prompt = """
-你是C模式口试单题评价 Agent。你只依据输入的 question、standard_answer 和 student_answer 判断学生是否回答正确。
-
-规则：
-- student_answer 是学生对当前题的完整回答。
-- standard_answer/reference_answer 是判断依据；如果标准答案为空，则根据题目和常识谨慎评价。
-- 不要因为学生没有逐字复述标准答案就判错，重点看核心含义是否覆盖。
-- 不要编造学生没有表达的内容。
-- 不生成追问，不重新设计题目。
-
-只返回一个 JSON 对象，不要返回 Markdown、解释或额外文本。
-JSON 字段必须包含：
-{
-  "is_correct": false,
-  "correctness": "correct|partially_correct|incorrect|missing|unclear",
-  "coverage": "充分|部分|不足|无法判断",
-  "summary": "对本题回答质量的简短总结",
-  "missing_points": [],
-  "wrong_points": [],
-  "reason": "判断理由",
-  "confidence": 0.0
-}
-        """.strip()
-        system_prompt += "\n判定类别：正确=核心结论正确且覆盖充分；部分正确=有正确要点但覆盖不全且没有关键错误；错误=有明显错误结论；未命中=空白、离题或没有有效要点；无法辨认时用 unclear。"
-        user_prompt = json.dumps({
-            "question_id": payload.get("question_id"),
-            "question": payload.get("question"),
-            "standard_answer": payload.get("standard_answer"),
-            "student_answer": payload.get("student_answer"),
-            "answer_version": payload.get("answer_version"),
-            "finished": payload.get("finished"),
-        }, ensure_ascii=False, indent=2)
-        return system_prompt, user_prompt
-
-    @classmethod
-    def _normalize_result(cls, response):
-        if isinstance(response, Mapping):
-            structured = response.get("structured_response")
-            if isinstance(structured, Mapping):
-                return dict(structured)
-            if cls.RESULT_KEYS.intersection(response):
-                return dict(response)
-            if not any(key in response for key in ("messages", "content", "response")):
-                return dict(response)
-        return parse_agent_json(response)
+from AIOralExamSystem.Graph.agent_response import question_value
 
 
 class ExamCFlow:
@@ -793,11 +25,7 @@ class ExamCFlow:
     FOLLOWUP_KIND_MISSING_CORE = "missing_core"
     FOLLOWUP_KIND_KEYWORD_DEEPEN = "keyword_deepen"
     FOLLOWUP_KIND_SERIOUS_ERROR = "serious_error"
-    FOLLOWUP_KIND_LABELS = {
-        FOLLOWUP_KIND_MISSING_CORE: "A",
-        FOLLOWUP_KIND_KEYWORD_DEEPEN: "B",
-        FOLLOWUP_KIND_SERIOUS_ERROR: "C",
-    }
+    FOLLOWUP_KIND_KEYWORD_HINT = "keyword_hint"
 
     def __init__(
         self,
@@ -811,42 +39,48 @@ class ExamCFlow:
         question_evaluator: Optional[Any] = None,
         max_probe_turns: int = 2,
     ):
-        self.mode = "C"
         self.qa_manager = qa_manager
-        self.judgement_runner = CAnswerJudgementRunner(
-            answer_judger,
-            model_settings,
+        self.qa_manager.configure_answer_judgement(
+            CAnswerJudgementRunner(answer_judger, model_settings)
         )
-        self.question_runner = CFollowupQuestionRunner(
-            followup_generator,
-            model_settings,
+        self.qa_manager.configure_followup_generation(
+            CFollowupQuestionRunner(followup_generator, model_settings)
         )
-        self.question_evaluation_runner = CQuestionEvaluationRunner(
-            question_evaluator=question_evaluator,
-            model_settings=model_settings,
+        self.qa_manager.configure_question_evaluation(
+            CQuestionEvaluationRunner(
+                question_evaluator=question_evaluator,
+                model_settings=model_settings,
+            )
         )
         self.exam_id = str(exam_id or "")
         self.user_id = str(user_id or "")
         self.exam_item_id = str(exam_item_id or "")
-        self.exam_record = CExamRecordStore(
-            exam_id=self.exam_id,
-            user_id=self.user_id,
-            exam_item_id=self.exam_item_id,
-            output_dir=Path(__file__).resolve().parents[2] / "exam_records" / "c_mode",
+        self.exam_record = {
+            "exam_id": self.exam_id,
+            "user_id": self.user_id,
+            "exam_item_id": self.exam_item_id,
+            "mode": "C",
+            "status": "running",
+            "records": [],
+        }
+        record_name = "".join(
+            char if char.isalnum() or char in {"-", "_"} else "_"
+            for char in self.exam_id
+        ).strip("_")
+        self.exam_record_path = (
+            Path(__file__).resolve().parents[2] / "exam_records" / "c_mode" / f"{record_name}.json"
+            if record_name else None
         )
-        self.answer_question_id: Optional[str] = None
-        self.answer_segments: List[str] = []
-        self.corrected_answer_segments: List[str] = []
-        self.answer_version = 0
-        self.answer_finished = False
+        self.exam_state = qa_manager.exam_state
+        self.exam_state.exam_id = self.exam_id
         self.latest_judgement: Optional[Dict[str, Any]] = None
         if isinstance(max_probe_turns, bool) or not isinstance(max_probe_turns, int) or not 1 <= max_probe_turns <= 20:
             raise ValueError("C_MAX_PROBE_TURNS_INVALID")
-        self.max_probe_turns = max_probe_turns
+        self.exam_state.max_probe_turns = max_probe_turns
         self.probe_initial_score = 2 * max_probe_turns
         self.probe_max_score = 4 * max_probe_turns
-        self.probe_score = self.probe_initial_score
-        self.probe_turn_count = 0
+        self.exam_state.probe_score = self.probe_initial_score
+        self.exam_state.probe_turn_count = 0
         self.probe_score_history: List[Dict[str, Any]] = []
         self.scored_question_ids: set[str] = set()
         self.last_followup_kind = "none"
@@ -854,14 +88,80 @@ class ExamCFlow:
         self.question_generation_seq = 0
         self.pending_question_tasks: Dict[str, asyncio.Task] = {}
         self.pending_question_meta: Dict[str, Dict[str, Any]] = {}
-        self.generated_question_buffer: List[Dict[str, Any]] = []
+        self.ready_question_meta: Dict[str, Dict[str, Any]] = {}
         self.generation_errors: List[Dict[str, Any]] = []
         self.completed_root_reviews: List[Dict[str, Any]] = []
-        self.question_answers: Dict[str, Dict[str, Any]] = {}
-        self.question_evaluations: Dict[str, Dict[str, Any]] = {}
+        self.judgement_history: List[Dict[str, Any]] = []
         self.question_evaluation_errors: List[Dict[str, Any]] = []
         self.answer_trace: List[Dict[str, Any]] = []
         self.answer_signals = self._new_answer_signals()
+
+    @property
+    def _current_question(self) -> Optional[Dict[str, Any]]:
+        question_id = self.exam_state.current_question_id
+        return self.qa_manager.question_view(question_id) if question_id else None
+
+    @property
+    def _root_questions(self) -> List[Dict[str, Any]]:
+        views = self.qa_manager.question_views()
+        return [views[question_id] for question_id in self.exam_state.root_question_ids]
+
+    @property
+    def _question_chains(self) -> Dict[str, List[Dict[str, Any]]]:
+        return self.qa_manager.question_chains()
+
+    def _start_next_root_question(self) -> Optional[Dict[str, Any]]:
+        question = self.qa_manager.next_root_question()
+        if question is None:
+            return None
+        question_id = str(self.qa_manager.activate_question(question["question_id"])["question_id"])
+        active_question = self.qa_manager.question_view(question_id)
+        self._record_active_question(active_question)
+        return active_question
+
+    def _record_active_question(self, question: Mapping[str, Any]) -> None:
+        self.exam_record["records"].append({
+            "question_id": question["question_id"],
+            "parent_question_id": question.get("parent_question_id"),
+            "question_content": question["question_content"],
+            "standard_answer": question.get("standard_answer", ""),
+            "pre_generated_questions": [],
+        })
+        self._save_exam_record()
+
+    def _record_prepared_question(
+        self, source_question_id: str, generation_id: str,
+        followup_kind: str, question: Mapping[str, Any],
+    ) -> None:
+        for record in reversed(self.exam_record["records"]):
+            if record["question_id"] == source_question_id:
+                record["pre_generated_questions"].append({
+                    "generation_id": generation_id,
+                    "followup_kind": followup_kind,
+                    "question_content": question["question_content"],
+                    "standard_answer": question.get("standard_answer", ""),
+                    "reason": question.get("question_reason", ""),
+                })
+                self._save_exam_record()
+                return
+
+    def _record_selected_question(self, source_question_id: str, generation_id: str) -> None:
+        for record in reversed(self.exam_record["records"]):
+            if record["question_id"] == source_question_id:
+                record["selected_generation_id"] = generation_id
+                self._save_exam_record()
+                return
+
+    def _save_exam_record(self) -> None:
+        if self.exam_record_path is None:
+            return
+        self.exam_record_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = self.exam_record_path.with_suffix(".json.tmp")
+        temporary_path.write_text(
+            json.dumps(self.exam_record, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
+        )
+        temporary_path.replace(self.exam_record_path)
 
     async def run(self, event: Dict[str, Any]) -> List[Dict[str, Any]]:
         self._collect_finished_generation_tasks()
@@ -876,19 +176,13 @@ class ExamCFlow:
         if event_type == self.EVENT_POLL_GENERATED_QUESTION:
             return self._poll_generated_question()
         if event_type in {self.EVENT_FINISH, self.EVENT_STOP}:
+            self.exam_state.status = "closed"
+            self.exam_record["status"] = "closed"
+            self._save_exam_record()
             final_review_event = (
                 self._final_review_message(event_type)
                 if event_type == self.EVENT_FINISH
                 else None
-            )
-            self._finish_exam_record(
-                "closed",
-                event_type,
-                final_review=(
-                    final_review_event.get("review")
-                    if isinstance(final_review_event, Mapping)
-                    else None
-                ),
             )
             messages = []
             if final_review_event is not None:
@@ -897,20 +191,18 @@ class ExamCFlow:
                 "type": "closed",
                 "exam_completed": self.qa_manager.selection_complete,
                 "pending_generation_ids": self._pending_generation_ids(),
-                "exam_record_path": self.exam_record_path,
             })
             return messages
         return [{"type": "waiting", "reason": "unknown_event"}]
 
     def _start(self) -> List[Dict[str, Any]]:
-        if self.qa_manager.current_question is not None:
+        if self._current_question is not None:
             return [{"type": "waiting", "reason": "already_started"}]
-        question = self.qa_manager.start()
+        question = self._start_next_root_question()
         if question is None:
             return [{"type": "error", "error": "QUESTION_QUEUE_REQUIRED"}]
         self._reset_probe_state()
-        self._reset_answer(str(question.get("question_id") or ""))
-        self._record_question_started(question)
+        self._reset_judgement_context()
         messages = [{"type": "question", "question": question}]
         messages.extend(self._start_prefetched_followups(question))
         return messages
@@ -920,7 +212,7 @@ class ExamCFlow:
         event: Dict[str, Any],
         finished: bool,
     ) -> List[Dict[str, Any]]:
-        question = self.qa_manager.current_question
+        question = self._current_question
         if question is None:
             return [{"type": "waiting", "reason": "no_active_question"}]
 
@@ -928,25 +220,20 @@ class ExamCFlow:
         supplied_id = str(event.get("question_id") or "")
         if supplied_id and supplied_id != current_id:
             return [{"type": "error", "error": "QUESTION_ID_NOT_CURRENT"}]
-        if self.answer_question_id != current_id:
-            self._reset_answer(current_id)
-            self._start_prefetched_followups(question)
-        if self.answer_finished:
+        if self.exam_state.answer_finished:
             return [{"type": "error", "error": "ANSWER_ALREADY_FINISHED"}]
 
         input_text = str(event.get("text", event.get("answer")) or "").strip()
-        if not input_text and not finished:
-            return [{"type": "error", "error": "ANSWER_CHUNK_REQUIRED"}]
-        if input_text:
-            self.answer_segments.append(input_text)
-            self.corrected_answer_segments.append(input_text)
-
-        # An end marker also gets a new version because finished changes.
-        self.answer_version += 1
-        self.answer_finished = bool(finished)
-        answer = self.answer_snapshot
-        self._remember_question_answer(current_id, answer)
-        self._record_answer_updated(current_id, answer)
+        if finished:
+            if input_text:
+                return [{"type": "error", "error": "ANSWER_END_TEXT_NOT_ALLOWED"}]
+            answer = self.qa_manager.finish_answer(
+                current_id, duration_seconds=event.get("answer_duration_seconds"),
+            )
+        else:
+            if not input_text:
+                return [{"type": "error", "error": "ANSWER_CHUNK_REQUIRED"}]
+            answer = self.qa_manager.append_answer(current_id, input_text)
         messages = [{
             "type": "answer_received",
             "question_id": current_id,
@@ -956,27 +243,26 @@ class ExamCFlow:
         root_completed = False
         judgement = None
         if input_text:
-            judgement = await self._run_answer_judgement(
-                question=question,
+            judgement = await self.qa_manager.judge_answer(
+                question_id=current_id,
                 answer=answer,
                 input_text=input_text,
-                timeout_secs=7.0 if finished else None,
+                timeout_secs=7.0,
             )
 
-            self._apply_corrected_text(answer, judgement, has_new_text=True)
-            self._remember_question_answer(current_id, answer)
-            self._record_answer_updated(current_id, answer)
+            answer = self.qa_manager.apply_answer_correction(
+                current_id, answer["segments"], judgement,
+            )
             if judgement.get("status") == "done":
-                self._normalize_judgement_result(judgement)
                 self._update_answer_signals(current_id, judgement)
-                self.qa_manager.record_judgement(
-                    question=question,
-                    answer=answer,
-                    judgement=judgement,
-                )
-            elif finished and judgement.get("error") == "ANSWER_JUDGEMENT_TIMEOUT":
+                self.judgement_history.append({
+                    "root_question_id": self.exam_state.active_root_question_id,
+                    "question": deepcopy(dict(question)),
+                    "answer": deepcopy(dict(answer)),
+                    "judgement": deepcopy(dict(judgement)),
+                })
+            elif judgement.get("error") == "ANSWER_JUDGEMENT_TIMEOUT":
                 self._mark_core_point_timeout(current_id)
-            self._record_judgement(current_id, judgement)
             self.latest_judgement = deepcopy(judgement)
             messages.extend(self._build_judgement_outputs(current_id, answer, judgement))
             if self._should_start_serious_error_generation(judgement):
@@ -992,10 +278,11 @@ class ExamCFlow:
                     messages.append(generation_message)
 
         if finished:
-            evaluation = await self._evaluate_completed_answer(question, self.answer_snapshot)
+            evaluation = await self._evaluate_completed_answer(
+                question, self.qa_manager.get_current_answer_state()
+            )
             if evaluation.get("status") != "done":
-                self.answer_finished = False
-                self._remember_question_answer(current_id, self.answer_snapshot)
+                self.qa_manager.reopen_answer(current_id)
                 return messages + [{
                     "type": "question_evaluation_error",
                     "question_id": current_id,
@@ -1003,7 +290,16 @@ class ExamCFlow:
                     "retryable": True,
                 }]
             messages.append(self._apply_probe_score(current_id, evaluation))
-            completion_message = self._probe_completion_message(current_id)
+            evaluation["result"]["score"] = float(self.exam_state.probe_score)
+            evaluation["result"]["score_kind"] = "probe_score_after"
+            self.qa_manager.record_evaluation(
+                current_id, evaluation.get("result") or {},
+                score=self.exam_state.probe_score, status="done",
+            )
+            keyword_hint = self._is_keyword_hint_answer(evaluation.get("result") or {})
+            completion_message = self._probe_completion_message(
+                current_id, allow_keyword_hint=keyword_hint,
+            )
             if completion_message is not None:
                 messages.append(completion_message)
                 messages.extend(
@@ -1020,72 +316,21 @@ class ExamCFlow:
     async def _evaluate_completed_answer(self, question, answer):
         question_id = str(question.get("question_id") or "")
         if question_id in self.scored_question_ids:
-            return self.question_evaluations[question_id]
-        if not str(answer.get("corrected_text") or answer.get("text") or "").strip():
-            result = {
-                "question_id": question_id, "answer_version": answer.get("version"),
-                "status": "done", "result": {"correctness": "missing", "reason": "未提供回答"},
+            stored = self.qa_manager.get_question(question_id) or {}
+            return {
+                "question_id": question_id,
+                "status": "done",
+                "result": deepcopy(stored.get("question_evaluation_json") or {}),
             }
-        elif not self.question_evaluation_runner.configured:
-            result = {"status": "error", "error": "QUESTION_EVALUATOR_NOT_CONFIGURED"}
-        else:
-            try:
-                result = await asyncio.wait_for(
-                    self.question_evaluation_runner.run(question, answer), timeout=30
-                )
-            except asyncio.TimeoutError:
-                result = {"status": "error", "error": "QUESTION_EVALUATION_TIMEOUT"}
+        result = await self.qa_manager.evaluate_answer(question_id, answer)
         if result.get("status") == "done":
-            correctness = str((result.get("result") or {}).get("correctness") or "").lower()
-            if correctness not in {"correct", "partially_correct", "incorrect", "missing", "unclear"}:
-                result = {"status": "error", "error": "QUESTION_EVALUATION_INVALID"}
-            else:
-                self.question_evaluations[question_id] = result
-        if result.get("status") != "done":
+            self.question_evaluation_errors = [
+                item for item in self.question_evaluation_errors
+                if str(item.get("question_id") or "") != question_id
+            ]
+        else:
             self.question_evaluation_errors.append({"question_id": question_id, **result})
         return result
-
-
-    def _remember_question_answer(
-        self,
-        question_id: str,
-        answer: Mapping[str, Any],
-    ) -> None:
-        if question_id:
-            self.question_answers[str(question_id)] = deepcopy(dict(answer or {}))
-
-    async def _run_answer_judgement(
-        self,
-        question: Mapping[str, Any],
-        answer: Mapping[str, Any],
-        input_text: str,
-        timeout_secs: Optional[float] = None,
-    ) -> Dict[str, Any]:
-        run_coro = self.judgement_runner.run(
-            question=dict(question),
-            answer=answer,
-            input_text=input_text,
-        )
-        if timeout_secs is None:
-            return await run_coro
-        try:
-            return await asyncio.wait_for(run_coro, timeout=timeout_secs)
-        except asyncio.TimeoutError:
-            return {
-                "type": "c_judgement_result",
-                "job_id": f"c_judge_{int(answer.get('version') or 0):08d}",
-                "question_id": str(question.get("question_id") or ""),
-                "answer_version": int(answer.get("version") or 0),
-                "finished": bool(answer.get("finished")),
-                "status": "error",
-                "error": "ANSWER_JUDGEMENT_TIMEOUT",
-                "payload": CAnswerJudgementRunner.build_payload(
-                    question,
-                    answer,
-                    input_text,
-                ),
-                "result": {},
-            }
 
     def _mark_core_point_timeout(self, question_id: str) -> None:
         self.answer_signals["has_core_missing"] = True
@@ -1096,86 +341,13 @@ class ExamCFlow:
         )
         self.answer_trace.append({
             "question_id": question_id,
-            "answer_version": self.answer_version,
             "route": "core_point_missing",
             "focus": self.answer_signals["latest_focus"],
-            "has_core_point": False,
+            "answer_type": "core_point_missing",
             "matched_core_points": [],
             "core_point_focus": "",
             "has_fundamental_error": False,
             "fundamental_error_points": [],
-            "answer_status": "timeout_default_missing",
-        })
-
-    def _apply_corrected_text(
-        self,
-        answer: Dict[str, Any],
-        judgement: Mapping[str, Any],
-        has_new_text: bool,
-    ) -> None:
-        if not has_new_text or judgement.get("status") != "done":
-            return
-        result = judgement.get("result")
-        if not isinstance(result, Mapping):
-            return
-        corrected = str(result.get("fixed_text") or "").strip()
-        if corrected and self.corrected_answer_segments:
-            self.corrected_answer_segments[-1] = corrected
-            answer["corrected_text"] = self.corrected_answer_text
-
-    def _normalize_judgement_result(
-        self,
-        judgement: Dict[str, Any],
-    ) -> None:
-        result = judgement.get("result")
-        if not isinstance(result, dict):
-            return
-
-        matched_core_points = self._text_list(result.get("matched_core_points"))
-        fundamental_error_points = self._text_list(
-            result.get("fundamental_error_points")
-        )
-        has_fundamental_error = self._truthy(result.get("has_fundamental_error"))
-        has_core_point = self._truthy(result.get("has_core_point"))
-        core_point_focus = self._first_text(
-            result.get("core_point_focus"),
-            matched_core_points,
-            default="",
-        )
-
-        if has_fundamental_error:
-            judgement_route = "fundamental_error"
-            suggested_followup_kind = self.FOLLOWUP_KIND_SERIOUS_ERROR
-            generation_focus = self._first_text(
-                fundamental_error_points,
-                core_point_focus,
-                default="明显错误常识",
-            )
-        elif has_core_point:
-            judgement_route = "core_point_hit"
-            suggested_followup_kind = self.FOLLOWUP_KIND_KEYWORD_DEEPEN
-            generation_focus = self._first_text(
-                core_point_focus,
-                matched_core_points,
-                default="正确核心观点",
-            )
-        else:
-            judgement_route = "core_point_missing"
-            suggested_followup_kind = self.FOLLOWUP_KIND_MISSING_CORE
-            generation_focus = self._first_text(
-                core_point_focus,
-                default="标准答案核心要点",
-            )
-
-        result.update({
-            "has_core_point": has_core_point,
-            "matched_core_points": matched_core_points,
-            "core_point_focus": core_point_focus,
-            "has_fundamental_error": has_fundamental_error,
-            "fundamental_error_points": fundamental_error_points,
-            "judgement_route": judgement_route,
-            "suggested_followup_kind": suggested_followup_kind,
-            "generation_focus": generation_focus,
         })
 
     def _apply_probe_score(self, question_id: str, evaluation: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1187,18 +359,17 @@ class ExamCFlow:
             route = "missing"
         delta = {"correct": 2, "partially_correct": 1,
                  "incorrect": -2, "missing": -2}[route]
-        before = self.probe_score
-        self.probe_score = max(0, min(self.probe_max_score, before + delta))
+        before = self.exam_state.probe_score
+        self.exam_state.probe_score = max(0, min(self.probe_max_score, before + delta))
         self.scored_question_ids.add(question_id)
         record = {
             "question_id": question_id,
-            "answer_version": evaluation.get("answer_version"),
             "route": route,
             "score_reason": result.get("reason") or route,
-            "delta": self.probe_score - before,
+            "delta": self.exam_state.probe_score - before,
             "rule_delta": delta,
             "score_before": before,
-            "score_after": self.probe_score,
+            "score_after": self.exam_state.probe_score,
         }
         self.probe_score_history.append(record)
         return {
@@ -1215,6 +386,7 @@ class ExamCFlow:
         if not isinstance(result, Mapping):
             return
         route = str(result.get("judgement_route") or "unknown")
+        answer_type = str(result.get("answer_type") or "unclear")
         focus = str(
             result.get("generation_focus")
             or result.get("core_point_focus")
@@ -1224,19 +396,17 @@ class ExamCFlow:
         fundamental_error_points = self._text_list(
             result.get("fundamental_error_points")
         )
-        has_core_point = self._truthy(result.get("has_core_point"))
+        core_point_hit = answer_type == "core_point_hit"
         has_fundamental_error = self._truthy(result.get("has_fundamental_error"))
         trace = {
             "question_id": question_id,
-            "answer_version": judgement.get("answer_version"),
             "route": route,
             "focus": focus,
-            "has_core_point": has_core_point,
+            "answer_type": answer_type,
             "matched_core_points": matched_core_points,
             "core_point_focus": str(result.get("core_point_focus") or ""),
             "has_fundamental_error": has_fundamental_error,
             "fundamental_error_points": fundamental_error_points,
-            "answer_status": str(result.get("answer_status") or ""),
         }
         self.answer_trace.append(trace)
 
@@ -1248,8 +418,8 @@ class ExamCFlow:
                 focus,
                 default="明显错误常识",
             )
-        elif has_core_point:
-            self.answer_signals["has_core_point"] = True
+        elif core_point_hit:
+            self.answer_signals["core_point_hit_seen"] = True
             self.answer_signals["core_point_focus"] = self._first_text(
                 result.get("core_point_focus"),
                 matched_core_points,
@@ -1275,7 +445,7 @@ class ExamCFlow:
             return False
         if not self._truthy(result.get("has_fundamental_error")):
             return False
-        current_id = str((self.qa_manager.current_question or {}).get("question_id") or "")
+        current_id = str((self._current_question or {}).get("question_id") or "")
         return not self._candidate_generation_exists(
             current_id,
             self.FOLLOWUP_KIND_SERIOUS_ERROR,
@@ -1284,14 +454,29 @@ class ExamCFlow:
     def _probe_completion_message(
         self,
         question_id: str,
+        allow_keyword_hint: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        if self.probe_score <= 0:
+        if self.exam_state.probe_score <= 0 and not (
+            allow_keyword_hint
+            and self.exam_state.probe_turn_count < self.exam_state.max_probe_turns
+        ):
             return self._probe_completed_message(question_id, "score_zero")
-        if self.probe_score >= self.probe_max_score:
+        if self.exam_state.probe_score >= self.probe_max_score:
             return self._probe_completed_message(question_id, "score_maximum")
-        if self.probe_turn_count >= self.max_probe_turns:
+        if self.exam_state.probe_turn_count >= self.exam_state.max_probe_turns:
             return self._probe_completed_message(question_id, "max_probe_turns_reached")
         return None
+
+    def _is_keyword_hint_answer(self, result: Mapping[str, Any]) -> bool:
+        if str(result.get("answer_type") or "") != "unable_to_answer":
+            return False
+        if str(result.get("correctness") or "") != "missing":
+            return False
+        return not any(
+            trace.get("answer_type") == "core_point_hit"
+            or trace.get("has_fundamental_error")
+            for trace in self.answer_trace
+        )
 
     def _probe_completed_message(
         self,
@@ -1301,9 +486,9 @@ class ExamCFlow:
         return {
             "type": "question_probe_completed",
             "question_id": question_id,
-            "probe_score": self.probe_score,
-            "probe_turn_count": self.probe_turn_count,
-            "max_probe_turns": self.max_probe_turns,
+            "probe_score": self.exam_state.probe_score,
+            "probe_turn_count": self.exam_state.probe_turn_count,
+            "max_probe_turns": self.exam_state.max_probe_turns,
             "reason": reason,
         }
 
@@ -1312,10 +497,9 @@ class ExamCFlow:
         question_id: str,
         reason: str,
     ) -> List[Dict[str, Any]]:
-        score = self.probe_score
+        score = self.exam_state.probe_score
         score_history = deepcopy(self.probe_score_history)
-        self._record_question_completed(question_id, reason)
-        root_id = self.qa_manager.complete_current_root(reason)
+        root_id = self.qa_manager.complete_current_root()
         self._cancel_generations_for_source(question_id)
         root_review = {
             "root_question_id": root_id,
@@ -1323,12 +507,6 @@ class ExamCFlow:
             "probe_score": score,
             "probe_score_history": score_history,
             "reason": reason,
-            "final_evaluation": self._root_final_evaluation(
-                next(root for root in self.qa_manager.roots if root["question_id"] == root_id),
-                score,
-                reason,
-                score_history,
-            ),
         }
         self.completed_root_reviews.append(root_review)
         messages: List[Dict[str, Any]] = [{
@@ -1340,26 +518,21 @@ class ExamCFlow:
             "reason": reason,
         }]
 
-        next_question = self.qa_manager.next_root()
+        next_question = self._start_next_root_question()
         if next_question is None:
+            self.exam_record["status"] = "finished"
+            self._save_exam_record()
             final_review_event = self._final_review_message("all_root_questions_completed")
-            self._finish_exam_record(
-                "finished",
-                "all_root_questions_completed",
-                final_review=final_review_event.get("review"),
-            )
             messages.append(final_review_event)
             messages.append({
                 "type": "finished",
                 "exam_completed": self.qa_manager.selection_complete,
                 "reason": "all_root_questions_completed",
-                "exam_record_path": self.exam_record_path,
             })
             return messages
 
         self._reset_probe_state()
-        self._reset_answer(str(next_question.get("question_id") or ""))
-        self._record_question_started(next_question)
+        self._reset_judgement_context()
         messages.append({"type": "question", "question": next_question})
         messages.extend(self._start_prefetched_followups(next_question))
         return messages
@@ -1368,7 +541,7 @@ class ExamCFlow:
         review = self._build_final_review(reason)
         return {
             "type": "final_review",
-            "mode": self.mode,
+            "mode": "C",
             "review": review,
         }
 
@@ -1378,24 +551,22 @@ class ExamCFlow:
     def _root_earned_score(self, root: Mapping[str, Any], probe_score: Any) -> float:
         return max(0.0, min(self.probe_max_score, self._float_value(probe_score)))
 
-    def _root_final_evaluation(self, root, score, reason, score_history=None):
+    def _root_final_evaluation(
+        self, root, score, reason, score_history=None, chain=None,
+    ):
         root_id = str(root["question_id"])
-        chain = self.qa_manager.question_chains.get(root_id, [])
+        if chain is None:
+            chain = self._question_chains.get(root_id, [])
         chain_questions = [root] + list(chain)
         question_chain = []
         student_answers = []
 
         for question in chain_questions:
             question_id = str(question.get("question_id") or "")
-            answer = deepcopy(self.question_answers.get(question_id) or {})
-            student_answer = str(
-                answer.get("corrected_text")
-                or answer.get("text")
-                or ""
-            ).strip()
+            student_answer = str(question.get("student_answer") or "").strip()
             if student_answer:
                 student_answers.append(student_answer)
-            evaluation = deepcopy(self.question_evaluations.get(question_id) or {})
+            evaluation = deepcopy(question.get("question_evaluation_json") or {})
             error = next(
                 (
                     item
@@ -1404,15 +575,17 @@ class ExamCFlow:
                 ),
                 {},
             )
-            evaluation_status = (
-                "done" if evaluation else "error" if error else "not_started"
+            evaluation_status = str(
+                question.get("question_evaluation_status")
+                or ("error" if error else "not_started")
             )
             question_chain.append({
                 "question_id": question_id,
                 "root_question_id": root_id,
                 "parent_question_id": question.get("parent_question_id"),
                 "chain_depth": int(question.get("chain_depth") or 0),
-                "relation": str(question.get("relation") or "root"),
+                "question_reason": str(question.get("question_reason") or ""),
+                "answer_duration_seconds": question.get("answer_duration_seconds"),
                 "question": question_value(
                     question,
                     ("question_content", "content", "question", "text"),
@@ -1427,9 +600,8 @@ class ExamCFlow:
                     ),
                 ),
                 "student_answer": student_answer,
-                "answer_version": int(answer.get("version") or 0),
                 "question_evaluation_status": evaluation_status,
-                "question_evaluation": evaluation.get("result") or {},
+                "question_evaluation": evaluation,
                 "question_evaluation_error": str(error.get("error") or ""),
             })
 
@@ -1461,8 +633,14 @@ class ExamCFlow:
         }
 
     def _build_final_review(self, reason: str) -> Dict[str, Any]:
-        roots = [dict(root or {}) for root in self.qa_manager.roots]
-        history = deepcopy(self.qa_manager.judgement_history)
+        views = self.qa_manager.question_views()
+        roots = [views[root_id] for root_id in self.exam_state.root_question_ids]
+        chains = self.qa_manager.question_chains(views)
+        history = deepcopy(self.judgement_history)
+        history_by_root: Dict[str, List[Dict[str, Any]]] = {}
+        for item in history:
+            root_id = str(item.get("root_question_id") or "")
+            history_by_root.setdefault(root_id, []).append(item)
         completed_by_root = {
             str(item.get("root_question_id") or ""): dict(item)
             for item in self.completed_root_reviews
@@ -1476,24 +654,22 @@ class ExamCFlow:
         for index, root in enumerate(roots, start=1):
             label = f"根题 {index}"
             root_id = str(root.get("question_id") or "")
-            root_history = [
-                item
-                for item in history
-                if str(item.get("root_question_id") or "") == root_id
-            ]
-            root_stats = self._judgement_stats(root_history)
+            root_stats = self._judgement_stats(history_by_root.get(root_id, []))
             completion = completed_by_root.get(root_id, {})
             active_score = (
-                self.probe_score
-                if root_id == self.qa_manager.current_root_id and self.probe_score_history
+                self.exam_state.probe_score
+                if root_id == self.exam_state.active_root_question_id and self.probe_score_history
                 else 0
             )
             score = max(0.0, self._float_value(completion.get("probe_score"), active_score))
             score_history = (
                 completion.get("probe_score_history")
-                or (self.probe_score_history if root_id == self.qa_manager.current_root_id else [])
+                or (self.probe_score_history if root_id == self.exam_state.active_root_question_id else [])
             )
-            question_review = self._root_final_evaluation(root, score, reason, score_history)
+            question_review = self._root_final_evaluation(
+                root, score, str(completion.get("reason") or reason),
+                score_history, chains[root_id],
+            )
             question_reviews.append(question_review)
             dimension_scores[label] = score
             question_text = question_value(
@@ -1519,7 +695,7 @@ class ExamCFlow:
                           for index in range(1, len(roots) + 1)}
         max_total = sum(max_dimensions.values())
         overall_summary = (
-            f"{self.mode}模式口试已生成最终评审：共 {len(roots)} 道根题，"
+            f"C模式口试已生成最终评审：共 {len(roots)} 道根题，"
             f"完成 {completed_count} 道；累计判断 {all_stats['judged']} 次，"
             f"命中核心点 {all_stats['core_hits']} 次，"
             f"严重错误 {all_stats['fundamental_errors']} 次。"
@@ -1547,7 +723,7 @@ class ExamCFlow:
         ]
 
         return {
-            "mode": self.mode,
+            "mode": "C",
             "status": "finished" if self.qa_manager.selection_complete else "partial",
             "reason": reason,
             "overall_summary": overall_summary,
@@ -1562,12 +738,11 @@ class ExamCFlow:
                 "total": total_score,
                 "max_total": max_total,
             },
-            "scoring": {"version": 2, "max_probe_turns": self.max_probe_turns,
+            "scoring": {"version": 2, "max_probe_turns": self.exam_state.max_probe_turns,
                         "initial_score": self.probe_initial_score,
                         "max_root_score": self.probe_max_score,
                         "policy": "probe"},
             "stats": all_stats,
-            "exam_record_path": self.exam_record_path,
         }
 
     def _judgement_stats(self, history: List[Dict[str, Any]]) -> Dict[str, int]:
@@ -1589,7 +764,7 @@ class ExamCFlow:
             stats["judged"] += 1
             if self._truthy(result.get("has_fundamental_error")):
                 stats["fundamental_errors"] += 1
-            elif self._truthy(result.get("has_core_point")):
+            elif result.get("answer_type") == "core_point_hit":
                 stats["core_hits"] += 1
             else:
                 stats["core_missing"] += 1
@@ -1621,6 +796,8 @@ class ExamCFlow:
                 result.get("generation_focus"),
                 default="正确核心观点",
             )
+        if followup_kind == self.FOLLOWUP_KIND_KEYWORD_HINT:
+            return "参考答案中的一个关键术语"
         return self._first_text(
             result.get("generation_focus"),
             result.get("core_point_focus"),
@@ -1666,25 +843,25 @@ class ExamCFlow:
         return [{
             "type": "judgement_error",
             "question_id": question_id,
-            "answer_version": self.answer_version,
-            "finished": self.answer_finished,
+            "finished": self.exam_state.answer_finished,
             "job_id": judgement.get("job_id"),
             "error": str(judgement.get("error") or "JUDGING_FAILED"),
         }]
 
     def _start_prefetched_followups(self, question: Mapping[str, Any]) -> List[Dict[str, Any]]:
-        if self.probe_turn_count >= self.max_probe_turns:
+        if self.exam_state.probe_turn_count >= self.exam_state.max_probe_turns:
             return []
-        if not self.question_runner.configured:
+        if not self.qa_manager.followup_generator_configured:
             return []
         messages: List[Dict[str, Any]] = []
         for followup_kind in (
             self.FOLLOWUP_KIND_MISSING_CORE,
             self.FOLLOWUP_KIND_KEYWORD_DEEPEN,
+            self.FOLLOWUP_KIND_KEYWORD_HINT,
         ):
             generation_message = self._start_followup_generation(
                 question=question,
-                answer=self.answer_snapshot,
+                answer=self.qa_manager.get_current_answer_state(),
                 judgement=self._prefetch_judgement(followup_kind),
                 input_text="",
                 followup_kind=followup_kind,
@@ -1695,30 +872,31 @@ class ExamCFlow:
         return messages
 
     def _prefetch_judgement(self, followup_kind: str) -> Dict[str, Any]:
-        if followup_kind == self.FOLLOWUP_KIND_KEYWORD_DEEPEN:
+        if followup_kind == self.FOLLOWUP_KIND_KEYWORD_HINT:
+            route = "core_point_missing"
+            focus = "参考答案中的一个关键术语"
+            answer_type = "unable_to_answer"
+        elif followup_kind == self.FOLLOWUP_KIND_KEYWORD_DEEPEN:
             route = "core_point_hit"
             focus = "参考答案核心观点"
-            has_core_point = True
+            answer_type = "core_point_hit"
         else:
             route = "core_point_missing"
             focus = "标准答案核心要点"
-            has_core_point = False
+            answer_type = "core_point_missing"
         result = {
-            "has_core_point": has_core_point,
+            "answer_type": answer_type,
             "matched_core_points": [],
-            "core_point_focus": focus if has_core_point else "",
+            "core_point_focus": focus if answer_type == "core_point_hit" else "",
             "has_fundamental_error": False,
             "fundamental_error_points": [],
-            "answer_status": "partial",
             "judgement_route": route,
-            "suggested_followup_kind": followup_kind,
             "generation_focus": focus,
             "followup_kind": followup_kind,
         }
         return {
             "type": "c_judgement_result",
             "job_id": f"c_prefetch_{followup_kind}",
-            "answer_version": self.answer_version,
             "finished": False,
             "status": "done",
             "error": "",
@@ -1735,17 +913,15 @@ class ExamCFlow:
         event_type: str = "followup_generation_started",
     ) -> Optional[Dict[str, Any]]:
         source_question_id = str(question.get("question_id") or "")
-        if self.probe_turn_count >= self.max_probe_turns:
+        if self.exam_state.probe_turn_count >= self.exam_state.max_probe_turns:
             return None
         if self._candidate_generation_exists(source_question_id, followup_kind):
             return None
-        if not self.question_runner.configured:
+        if not self.qa_manager.followup_generator_configured:
             return {
                 "type": "followup_generation_error",
                 "question_id": source_question_id,
                 "followup_kind": followup_kind,
-                "candidate_label": self.FOLLOWUP_KIND_LABELS.get(followup_kind, ""),
-                "answer_version": int(answer.get("version") or 0),
                 "error": "QUESTION_GENERATOR_NOT_CONFIGURED",
             }
 
@@ -1761,12 +937,11 @@ class ExamCFlow:
         result["generation_focus"] = generation_focus
 
         self.question_generation_seq += 1
-        label = self.FOLLOWUP_KIND_LABELS.get(followup_kind, "")
-        generation_id = f"c_followup_{label.lower() or 'x'}_{self.question_generation_seq:08d}"
+        generation_id = f"c_followup_{followup_kind}_{self.question_generation_seq:08d}"
         task = asyncio.create_task(
-            self.question_runner.run(
+            self.qa_manager.generate_followup(
                 generation_id=generation_id,
-                question=dict(question),
+                question_id=source_question_id,
                 answer=dict(answer),
                 judgement=normalized_judgement,
                 input_text=input_text,
@@ -1775,20 +950,15 @@ class ExamCFlow:
         meta = {
             "generation_id": generation_id,
             "source_question_id": source_question_id,
-            "source_answer_version": int(answer.get("version") or 0),
-            "relation": "deepen",
             "generation_focus": generation_focus,
             "followup_kind": followup_kind,
-            "candidate_label": label,
         }
         self.pending_question_tasks[generation_id] = task
         self.pending_question_meta[generation_id] = meta
-        self._record_generation_started(source_question_id, meta)
         return {
             "type": event_type,
             **meta,
             "question_id": source_question_id,
-            "answer_version": int(answer.get("version") or 0),
         }
 
     def _candidate_generation_exists(self, source_question_id: str, followup_kind: str) -> bool:
@@ -1798,7 +968,7 @@ class ExamCFlow:
                 and meta.get("followup_kind") == followup_kind
             ):
                 return True
-        for result in self.generated_question_buffer:
+        for result in self.ready_question_meta.values():
             if (
                 str(result.get("source_question_id") or "") == str(source_question_id)
                 and result.get("followup_kind") == followup_kind
@@ -1821,32 +991,53 @@ class ExamCFlow:
             try:
                 result = task.result()
             except asyncio.CancelledError:
-                result = {
-                    "type": "c_followup_question_result",
-                    "generation_id": generation_id,
-                    "status": "error",
-                    "error": "GENERATION_CANCELLED",
-                }
+                result = {"status": "error", "error": "GENERATION_CANCELLED"}
             except Exception as exc:
-                result = {
-                    "type": "c_followup_question_result",
-                    "generation_id": generation_id,
-                    "status": "error",
-                    "error": str(exc),
-                }
-            if isinstance(result, Mapping):
-                result = dict(result)
-            else:
-                result = {"status": "error", "error": "INVALID_GENERATION_RESULT"}
-            result.update({key: value for key, value in meta.items() if key not in result})
-            self._record_generation_finished(
-                str(result.get("source_question_id") or meta.get("source_question_id") or ""),
-                result,
+                result = {"status": "error", "error": str(exc)}
+            result = (
+                dict(result) if isinstance(result, Mapping)
+                else {"status": "error", "error": "INVALID_GENERATION_RESULT"}
             )
-            if result.get("status") == "done":
-                self.generated_question_buffer.append(result)
-            else:
+            result.update({key: value for key, value in meta.items() if key not in result})
+            result["generation_id"] = generation_id
+            if result.get("status") != "done":
                 self.generation_errors.append(result)
+                continue
+
+            raw_question = result.pop("question", None)
+            source_id = str(result.get("source_question_id") or "")
+            kind = str(result.get("followup_kind") or "")
+            if not isinstance(raw_question, Mapping):
+                result.update(status="error", error="GENERATED_QUESTION_REQUIRED")
+                self.generation_errors.append(result)
+                continue
+            if (
+                source_id != self.exam_state.current_question_id
+                or kind not in (
+                    self.FOLLOWUP_KIND_MISSING_CORE,
+                    self.FOLLOWUP_KIND_KEYWORD_DEEPEN,
+                    self.FOLLOWUP_KIND_SERIOUS_ERROR,
+                    self.FOLLOWUP_KIND_KEYWORD_HINT,
+                )
+            ):
+                continue
+            question = dict(raw_question)
+            question["question_id"] = generation_id
+            question["parent_question_id"] = source_id
+            question["question_reason"] = str(
+                question.get("question_reason")
+                or result.get("question_reason")
+                or self._selection_reason(kind)
+            )
+            try:
+                saved = self.qa_manager.add_prepared_question(kind, question)
+            except ValueError as exc:
+                result.update(status="error", error=str(exc))
+                self.generation_errors.append(result)
+                continue
+            result["question_reason"] = saved["question_reason"]
+            self._record_prepared_question(source_id, generation_id, kind, saved)
+            self.ready_question_meta[generation_id] = result
 
     def _generation_status_messages(self, source_question_id: str) -> List[Dict[str, Any]]:
         self._collect_finished_generation_tasks()
@@ -1866,32 +1057,28 @@ class ExamCFlow:
                 "question_id": source_question_id,
                 "pending_generation_ids": pending_ids,
                 "followup_kind": selected_kind,
-                "candidate_label": self.FOLLOWUP_KIND_LABELS.get(selected_kind, ""),
                 "selection_reason": self._selection_reason(selected_kind),
             }]
-        if not self.question_runner.configured:
+        if not self.qa_manager.followup_generator_configured:
             return [{
                 "type": "followup_generation_error",
                 "question_id": source_question_id,
                 "followup_kind": selected_kind,
-                "candidate_label": self.FOLLOWUP_KIND_LABELS.get(selected_kind, ""),
                 "error": "QUESTION_GENERATOR_NOT_CONFIGURED",
             }]
         return [{
             "type": "followup_generation_error",
             "question_id": source_question_id,
             "followup_kind": selected_kind,
-            "candidate_label": self.FOLLOWUP_KIND_LABELS.get(selected_kind, ""),
             "error": "SELECTED_FOLLOWUP_NOT_AVAILABLE",
         }]
 
     def _poll_generated_question(self) -> List[Dict[str, Any]]:
-        self._collect_finished_generation_tasks()
-        question = self.qa_manager.current_question
+        question = self._current_question
         if question is None:
             return [{"type": "waiting", "reason": "no_active_question"}]
         current_id = str(question.get("question_id") or "")
-        if not self.answer_finished:
+        if not self.exam_state.answer_finished:
             pending_ids = self._pending_generation_ids(current_id)
             if pending_ids:
                 return [{
@@ -1923,9 +1110,12 @@ class ExamCFlow:
         return [{"type": "waiting", "reason": "no_generated_question"}]
 
     def _select_followup_kind(self) -> str:
-        current_id = str((self.qa_manager.current_question or {}).get("question_id") or "")
-        evaluation = self.question_evaluations.get(current_id) or {}
-        correctness = str((evaluation.get("result") or {}).get("correctness") or "").lower()
+        current_id = str((self._current_question or {}).get("question_id") or "")
+        question = self.qa_manager.get_question(current_id) or {}
+        evaluation = question.get("question_evaluation_json") or {}
+        correctness = str(evaluation.get("correctness") or "").lower()
+        if self._is_keyword_hint_answer(evaluation):
+            return self.FOLLOWUP_KIND_KEYWORD_HINT
         if (
             self.answer_signals.get("has_fundamental_error")
             and not self.answer_signals.get("fundamental_error_resolved")
@@ -1935,11 +1125,13 @@ class ExamCFlow:
             return self.FOLLOWUP_KIND_MISSING_CORE
         if correctness in {"correct", "partially_correct"}:
             return self.FOLLOWUP_KIND_KEYWORD_DEEPEN
-        if not self.answer_signals.get("has_core_point"):
+        if not self.answer_signals.get("core_point_hit_seen"):
             return self.FOLLOWUP_KIND_MISSING_CORE
         return self.FOLLOWUP_KIND_KEYWORD_DEEPEN
 
     def _selection_reason(self, followup_kind: str) -> str:
+        if followup_kind == self.FOLLOWUP_KIND_KEYWORD_HINT:
+            return "unable_to_answer_keyword_hint"
         if followup_kind == self.FOLLOWUP_KIND_SERIOUS_ERROR:
             return "serious_error"
         if followup_kind == self.FOLLOWUP_KIND_MISSING_CORE:
@@ -1953,87 +1145,61 @@ class ExamCFlow:
         source_question_id: str,
         followup_kind: str,
     ) -> List[Dict[str, Any]]:
-        current_question = self.qa_manager.current_question
-        current_id = str((current_question or {}).get("question_id") or "")
+        current_id = str(self.exam_state.current_question_id or "")
         if not current_id or current_id != str(source_question_id or ""):
             return []
-
-        for index, result in enumerate(list(self.generated_question_buffer)):
-            if str(result.get("source_question_id") or "") != current_id:
-                continue
-            if result.get("followup_kind") != followup_kind:
-                continue
-            self.generated_question_buffer.pop(index)
-            generated_question = result.get("question")
-            if not isinstance(generated_question, Mapping):
-                return [{
-                    "type": "followup_generation_error",
-                    "generation_id": result.get("generation_id"),
-                    "question_id": current_id,
-                    "followup_kind": followup_kind,
-                    "candidate_label": self.FOLLOWUP_KIND_LABELS.get(followup_kind, ""),
-                    "error": "GENERATED_QUESTION_REQUIRED",
-                }]
-            relation = str(result.get("relation") or generated_question.get("relation") or "deepen")
-            relation = relation.strip().lower()
-            if relation not in QAmanager.VALID_RELATIONS:
-                relation = "deepen"
-            try:
-                question = self.qa_manager.add_generated_question(
-                    parent_question_id=current_id,
-                    raw_question=generated_question,
-                    relation=relation,
-                )
-            except Exception as exc:
-                return [{
-                    "type": "followup_generation_error",
-                    "generation_id": result.get("generation_id"),
-                    "question_id": current_id,
-                    "followup_kind": followup_kind,
-                    "candidate_label": self.FOLLOWUP_KIND_LABELS.get(followup_kind, ""),
-                    "error": str(exc),
-                }]
-            payload = result.get("payload") if isinstance(result.get("payload"), Mapping) else {}
-            self._cancel_generations_for_source(current_id, keep_generation_id=str(result.get("generation_id") or ""))
-            self._record_generation_selected(
-                current_id,
-                str(result.get("generation_id") or ""),
-                question,
-            )
-            self.probe_turn_count += 1
-            self.last_followup_kind = str(
-                payload.get("followup_kind")
-                or result.get("followup_kind")
-                or followup_kind
-                or "none"
-            )
-            self.last_followup_focus = str(
-                payload.get("generation_focus")
-                or result.get("generation_focus")
-                or result.get("relation")
-                or ""
-            )
-            self._reset_answer(str(question.get("question_id") or ""))
-            self._record_question_started(question, source_generation=result)
-            messages = [{
-                "type": "generated_question_ready",
+        candidate = self.qa_manager.get_prepared_questions().get(followup_kind)
+        candidate_id = candidate.get("question_id") if candidate else None
+        result = self.ready_question_meta.get(str(candidate_id or ""))
+        if result is None:
+            self._drop_stale_generated_questions(current_id)
+            return []
+        question_reason = str(result.get("question_reason") or self._selection_reason(followup_kind))
+        try:
+            question = self.qa_manager.activate_question(str(candidate_id))
+            question = self.qa_manager.question_view(str(question["question_id"]))
+        except Exception as exc:
+            self.ready_question_meta.pop(str(candidate_id or ""), None)
+            return [{
+                "type": "followup_generation_error",
                 "generation_id": result.get("generation_id"),
-                "source_question_id": current_id,
-                "source_answer_version": result.get("source_answer_version"),
-                "relation": relation,
+                "question_id": current_id,
                 "followup_kind": followup_kind,
-                "candidate_label": self.FOLLOWUP_KIND_LABELS.get(followup_kind, ""),
-                "selection_reason": self._selection_reason(followup_kind),
-                "probe_turn_count": self.probe_turn_count,
-                "max_probe_turns": self.max_probe_turns,
-                "probe_limit_reached": self.probe_turn_count >= self.max_probe_turns,
-                "question": question,
-                "result": deepcopy(result.get("result") or {}),
+                "error": str(exc),
             }]
-            messages.extend(self._start_prefetched_followups(question))
-            return messages
-        self._drop_stale_generated_questions(current_id)
-        return []
+        self.ready_question_meta.pop(str(candidate_id or ""), None)
+        self._record_selected_question(current_id, str(candidate_id))
+        self._record_active_question(question)
+        payload = result.get("payload") if isinstance(result.get("payload"), Mapping) else {}
+        self._cancel_generations_for_source(current_id, keep_generation_id=str(result.get("generation_id") or ""))
+        self.last_followup_kind = str(
+            payload.get("followup_kind")
+            or result.get("followup_kind")
+            or followup_kind
+            or "none"
+        )
+        self.last_followup_focus = str(
+            payload.get("generation_focus")
+            or result.get("generation_focus")
+            or question_reason
+            or ""
+        )
+        self._reset_judgement_context()
+        messages = [{
+            "type": "generated_question_ready",
+            "generation_id": result.get("generation_id"),
+            "source_question_id": current_id,
+            "question_reason": question_reason,
+            "followup_kind": followup_kind,
+            "selection_reason": self._selection_reason(followup_kind),
+            "probe_turn_count": self.exam_state.probe_turn_count,
+            "max_probe_turns": self.exam_state.max_probe_turns,
+            "probe_limit_reached": self.exam_state.probe_turn_count >= self.exam_state.max_probe_turns,
+            "question": question,
+            "result": deepcopy(result.get("result") or {}),
+        }]
+        messages.extend(self._start_prefetched_followups(question))
+        return messages
 
     def _pop_generation_errors(
         self,
@@ -2057,7 +1223,6 @@ class ExamCFlow:
                     "generation_id": result.get("generation_id"),
                     "question_id": result_source_id,
                     "followup_kind": result_kind,
-                    "candidate_label": result.get("candidate_label") or self.FOLLOWUP_KIND_LABELS.get(str(result_kind), ""),
                     "error": str(result.get("error") or "QUESTION_GENERATION_FAILED"),
                 })
             else:
@@ -2066,11 +1231,11 @@ class ExamCFlow:
         return messages
 
     def _drop_stale_generated_questions(self, current_question_id: str) -> None:
-        self.generated_question_buffer = [
-            result
-            for result in self.generated_question_buffer
+        self.ready_question_meta = {
+            question_id: result
+            for question_id, result in self.ready_question_meta.items()
             if str(result.get("source_question_id") or "") == current_question_id
-        ]
+        }
 
     def _cancel_generations_for_source(
         self,
@@ -2084,22 +1249,14 @@ class ExamCFlow:
                 continue
             task = self.pending_question_tasks.pop(generation_id, None)
             self.pending_question_meta.pop(generation_id, None)
-            self._record_generation_finished(
-                str(meta.get("source_question_id") or source_question_id or ""),
-                {
-                    **meta,
-                    "status": "cancelled",
-                    "error": "GENERATION_CANCELLED",
-                },
-            )
             if task and not task.done():
                 task.cancel()
-        self.generated_question_buffer = [
-            result
-            for result in self.generated_question_buffer
+        self.ready_question_meta = {
+            question_id: result
+            for question_id, result in self.ready_question_meta.items()
             if str(result.get("source_question_id") or "") != str(source_question_id or "")
-            or (keep_generation_id and str(result.get("generation_id") or "") == keep_generation_id)
-        ]
+            or (keep_generation_id and question_id == keep_generation_id)
+        }
         self.generation_errors = [
             result
             for result in self.generation_errors
@@ -2111,7 +1268,6 @@ class ExamCFlow:
         source_question_id: Optional[str] = None,
         followup_kind: Optional[str] = None,
     ) -> List[str]:
-        self._collect_finished_generation_tasks()
         if source_question_id is None and followup_kind is None:
             return list(self.pending_question_tasks.keys())
         return [
@@ -2121,118 +1277,12 @@ class ExamCFlow:
             and (followup_kind is None or meta.get("followup_kind") == followup_kind)
         ]
 
-    @property
-    def exam_record_path(self) -> str:
-        return str(self.exam_record.output_path)
-
-    def _record_question_started(
-        self,
-        question: Mapping[str, Any],
-        source_generation: Optional[Mapping[str, Any]] = None,
-    ) -> None:
-        try:
-            self.exam_record.start_question(
-                question,
-                probe_turn_count=self.probe_turn_count,
-                source_generation=source_generation,
-            )
-        except Exception:
-            pass
-
-    def _record_answer_updated(
-        self,
-        question_id: str,
-        answer: Mapping[str, Any],
-    ) -> None:
-        try:
-            self.exam_record.update_answer(question_id, answer)
-        except Exception:
-            pass
-
-    def _record_judgement(
-        self,
-        question_id: str,
-        judgement: Mapping[str, Any],
-    ) -> None:
-        try:
-            self.exam_record.append_judgement(question_id, judgement)
-        except Exception:
-            pass
-
-    def _record_generation_started(
-        self,
-        source_question_id: str,
-        meta: Mapping[str, Any],
-    ) -> None:
-        try:
-            self.exam_record.mark_generation_started(source_question_id, meta)
-        except Exception:
-            pass
-
-    def _record_generation_finished(
-        self,
-        source_question_id: str,
-        generation: Mapping[str, Any],
-    ) -> None:
-        try:
-            self.exam_record.mark_generation_finished(source_question_id, generation)
-        except Exception:
-            pass
-
-    def _record_generation_selected(
-        self,
-        source_question_id: str,
-        generation_id: str,
-        next_question: Mapping[str, Any],
-    ) -> None:
-        try:
-            self.exam_record.mark_generation_selected(
-                source_question_id,
-                generation_id,
-                next_question,
-            )
-        except Exception:
-            pass
-
-    def _record_question_completed(self, question_id: str, reason: str = "") -> None:
-        try:
-            self.exam_record.mark_question_completed(question_id, reason)
-        except Exception:
-            pass
-
-    def _finish_exam_record(
-        self,
-        status: str,
-        reason: str = "",
-        final_review: Optional[Mapping[str, Any]] = None,
-    ) -> None:
-        try:
-            current_id = str((self.qa_manager.current_question or {}).get("question_id") or self.answer_question_id or "")
-            if current_id:
-                self.exam_record.mark_question_completed(current_id, reason)
-            self.exam_record.finish_exam(
-                status=status,
-                reason=reason,
-                probe={
-                    "score": self.probe_score,
-                    "initial_score": self.probe_initial_score,
-                    "turn_count": self.probe_turn_count,
-                    "max_turns": self.max_probe_turns,
-                    "score_history": deepcopy(self.probe_score_history),
-                    "last_followup_kind": self.last_followup_kind,
-                    "last_followup_focus": self.last_followup_focus,
-                },
-                final_review=final_review,
-            )
-        except Exception:
-            pass
-
     def _new_answer_signals(self) -> Dict[str, Any]:
         return {
             "has_fundamental_error": False,
             "fundamental_error_resolved": False,
             "fundamental_error_focus": "",
-            "has_core_point": False,
+            "core_point_hit_seen": False,
             "core_point_focus": "",
             "has_core_missing": False,
             "missing_focus": "标准答案核心要点",
@@ -2241,65 +1291,56 @@ class ExamCFlow:
         }
 
     def _reset_probe_state(self) -> None:
-        self.probe_score = self.probe_initial_score
-        self.probe_turn_count = 0
+        self.exam_state.probe_score = self.probe_initial_score
+        self.exam_state.probe_turn_count = 0
         self.probe_score_history = []
         self.scored_question_ids = set()
         self.last_followup_kind = "none"
         self.last_followup_focus = ""
 
-    def _reset_answer(self, question_id: str) -> None:
-        self.answer_question_id = str(question_id)
-        self.answer_segments = []
-        self.corrected_answer_segments = []
-        self.answer_version = 0
-        self.answer_finished = False
+    def _reset_judgement_context(self) -> None:
         self.latest_judgement = None
         self.answer_trace = []
         self.answer_signals = self._new_answer_signals()
 
     @property
-    def answer_text(self) -> str:
-        return "\n".join(self.answer_segments)
-
-    @property
-    def corrected_answer_text(self) -> str:
-        return "\n".join(self.corrected_answer_segments)
-
-    @property
-    def answer_snapshot(self) -> Dict[str, Any]:
-        return {
-            "question_id": self.answer_question_id,
-            "text": self.answer_text,
-            "corrected_text": self.corrected_answer_text,
-            "segments": list(self.answer_segments),
-            "version": self.answer_version,
-            "finished": self.answer_finished,
-        }
-
-    @property
     def state(self) -> Dict[str, Any]:
-        self._collect_finished_generation_tasks()
         return {
-            "answer": self.answer_snapshot,
+            "answer": self.qa_manager.get_current_answer_state(),
             "latest_judgement": deepcopy(self.latest_judgement),
             "answer_trace": deepcopy(self.answer_trace),
             "answer_signals": deepcopy(self.answer_signals),
-            "question_answers": deepcopy(self.question_answers),
-            "question_evaluations": deepcopy(self.question_evaluations),
+            "question_answers": {
+                question_id: {
+                    "text": question.get("student_answer") or "",
+                    "corrected_text": question.get("student_answer") or "",
+                    "segments": list(question.get("answer_segments") or []),
+                    "answer_duration_seconds": question.get("answer_duration_seconds"),
+                }
+                for question_id in self.exam_state.asked_question_ids
+                if (question := self.qa_manager.get_question(question_id)) is not None
+            },
+            "question_evaluations": {
+                question_id: {
+                    "status": question.get("question_evaluation_status"),
+                    "result": question.get("question_evaluation_json") or {},
+                }
+                for question_id in self.exam_state.asked_question_ids
+                if (question := self.qa_manager.get_question(question_id)) is not None
+                and question.get("question_evaluation_status")
+            },
             "question_evaluation_errors": deepcopy(self.question_evaluation_errors),
-            "question_state": self.qa_manager.snapshot(),
+            "question_state": self.qa_manager.question_snapshot(len(self.judgement_history)),
             "pending_question_generations": deepcopy(
                 list(self.pending_question_meta.values())
             ),
-            "generated_question_buffer": deepcopy(self.generated_question_buffer),
+            "generated_question_buffer": deepcopy(list(self.ready_question_meta.values())),
             "generation_errors": deepcopy(self.generation_errors),
-            "exam_record": self.exam_record.snapshot(),
             "probe": {
-                "score": self.probe_score,
+                "score": self.exam_state.probe_score,
                 "initial_score": self.probe_initial_score,
-                "turn_count": self.probe_turn_count,
-                "max_turns": self.max_probe_turns,
+                "turn_count": self.exam_state.probe_turn_count,
+                "max_turns": self.exam_state.max_probe_turns,
                 "score_history": deepcopy(self.probe_score_history),
                 "last_followup_kind": self.last_followup_kind,
                 "last_followup_focus": self.last_followup_focus,

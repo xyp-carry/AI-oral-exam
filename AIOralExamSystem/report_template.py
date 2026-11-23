@@ -28,7 +28,14 @@ class ReportTemplate:
         modules = data.get("modules")
         if not isinstance(modules, list) or not modules:
             raise ValueError("报告模板缺少 modules")
-        self.modules = sorted(modules, key=lambda item: item["sort_order"])
+        self.modules = sorted((dict(module) for module in modules), key=lambda item: item["sort_order"])
+        for module in self.modules:
+            body = module.get("template_body")
+            if isinstance(body, str):
+                # Templates saved before the field-name correction may still contain this typo.
+                module["template_body"] = body.replace(
+                    "[FIELD:doc_auth anomaly |", "[FIELD:doc_auth_anomaly |"
+                )
         self.fields: dict[str, FieldSpec] = {}
         for module in self.modules:
             body = module.get("template_body")
@@ -91,28 +98,6 @@ class ReportTemplate:
             match.group(1).split("|", 1)[0].strip()
             for match in FIELD_PATTERN.finditer(report)
         })
-
-    def document_instruction(self, task: str, report_path: Path) -> str:
-        rules = [
-            {
-                "module_key": module["module_key"],
-                "template_prompt": module.get("template_prompt", ""),
-            }
-            for module in self.modules
-        ]
-        return "\n\n".join([
-            task,
-            f"报告模板已创建在 {report_path}。请直接修改这份 Markdown 文档。",
-            "先查询远程分支并选择合适分支，调用 git_repository 获取仓库，再用文件和 Git 工具取得证据。",
-            "调用 read_report 阅读现有模板；使用 rewriteDocument 将每个完整的 [FIELD:...] 占位符"
-            "替换为实际分析内容。可分批修改，不要改动报告标题、章节结构和表头。",
-            "表格占位符请替换为 Markdown 表格数据行；缺少证据时填写“未发现证据”，"
-            "工具结果显示 truncated 时不得当作完整统计，不要编造事实。",
-            "完成后调用 check_report 查看未填写字段；如仍有占位符，继续修改。"
-            "最后调用 read_report 回读关键段落并自行检查内容和格式。",
-            "最终回复简述已写入的报告路径、选用分支与未能查明的事项；不要输出 fields JSON。",
-            "各模块分析规则：" + json.dumps(rules, ensure_ascii=False),
-        ])
 
     @staticmethod
     def write_report(report: str, current_directory: Path) -> Path:

@@ -1,31 +1,65 @@
+from __future__ import annotations
+
 import asyncio
-import logging
 from abc import abstractmethod
 from asyncio import iscoroutinefunction
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from AIOralExamSystem.utils.base_object import BaseObject
 
+if TYPE_CHECKING:
+    from langchain_core.tools import StructuredTool
+    from pydantic import BaseModel
+
 
 DEFAULT_TOOL_TIMEOUT_SECONDS = 60
-logger = logging.getLogger(__name__)
 
 
 class BaseTool(BaseObject):
     """Base class for project tools."""
 
-    def __init__(self, name: str):
+    args_schema: type[BaseModel] | None = None
+    description: str = ""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        args_schema: type[BaseModel] | None = None,
+        description: str | None = None,
+    ):
         super().__init__()
         self._name = name
+        if args_schema is not None:
+            self.args_schema = args_schema
+        if description is not None:
+            self.description = description
         self._approval_result: Optional[bool] = None
         self._error_msg: str = ""
         self.timeout_seconds = DEFAULT_TOOL_TIMEOUT_SECONDS
 
+    def to_langchain_tool(self) -> StructuredTool:
+        """Expose this tool's existing execute path as a LangChain tool."""
+        from langchain_core.tools import StructuredTool
+        from pydantic import BaseModel
+
+        if not isinstance(self.args_schema, type) or not issubclass(
+            self.args_schema, BaseModel
+        ):
+            raise ValueError(f"tool [{self.name}] must define a Pydantic args_schema")
+        if not isinstance(self.description, str) or not self.description.strip():
+            raise ValueError(f"tool [{self.name}] must define a description")
+
+        return StructuredTool.from_function(
+            coroutine=self.execute,
+            name=self.name,
+            description=self.description,
+            args_schema=self.args_schema,
+            infer_schema=False,
+        )
+
     async def execute(self, *args, **kwargs) -> Any:
-        heartbeat_started = False
         try:
-            await self.start_heartbeat()
-            heartbeat_started = True
             return await asyncio.wait_for(
                 self._execute_run(*args, **kwargs),
                 timeout=self.timeout_seconds,
@@ -34,12 +68,6 @@ class BaseTool(BaseObject):
             return self._build_timeout_response()
         except Exception as exc:
             return self._build_execution_error_response(exc)
-        finally:
-            if heartbeat_started:
-                try:
-                    await self.stop_heartbeat()
-                except Exception as exc:
-                    logger.warning("Failed to stop tool heartbeat for %s: %s", self.name, exc)
 
     async def _execute_run(self, *args, **kwargs) -> Any:
         run_method = self._run

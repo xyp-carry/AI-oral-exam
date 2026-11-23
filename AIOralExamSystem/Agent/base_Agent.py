@@ -3,126 +3,28 @@ from langchain_openai import ChatOpenAI
 
 from loguru import logger
 
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, RemoveMessage
+from langchain_core.messages.utils import convert_to_messages
 from langchain_core.tools import BaseTool
 from langchain_core.agents import AgentAction, AgentFinish
-from typing import Awaitable, Callable, List
+from typing import Any, Callable, List
 import inspect
 from abc import abstractmethod
 from langchain.agents import create_agent
 from langchain_core.callbacks.base import BaseCallbackHandler
-from langchain.agents.middleware import (
-    AgentMiddleware,
-    ModelCallLimitMiddleware,
-    ModelRequest,
-    ModelResponse,
-)
 import asyncio
+import copy
 import json
 import math
-from AIOralExamSystem.Agent.base_prompt import BasePrompt
-
-
-
-class FinalizationBudgetMiddleware(AgentMiddleware):
-    """Tell an agent to finish required work as its model-call budget runs low."""
-
-    def __init__(
-        self,
-        agent_name: str,
-        max_iterations: int,
-        warning_ratio: float = 0.8,
-        rewrite_tool_name: str | None = None,
-    ):
-        super().__init__()
-        self.agent_name = agent_name
-        self.max_iterations = max(1, int(max_iterations))
-        self.warning_ratio = float(warning_ratio)
-        if not 0 < self.warning_ratio <= 1:
-            raise ValueError("finish_warning_ratio must be in the range (0, 1]")
-        self.warning_at = max(1, math.ceil(self.max_iterations * self.warning_ratio))
-        self.rewrite_tool_name = rewrite_tool_name
-
-    def wrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], ModelResponse],
-    ) -> ModelResponse:
-        return handler(self._prepare_request(request))
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        return await handler(self._prepare_request(request))
-
-    def _prepare_request(self, request: ModelRequest) -> ModelRequest:
-        completed = int(request.state.get("run_model_call_count", 0) or 0)
-        current = completed + 1
-        if current < self.warning_at:
-            return request
-
-        instruction = self._build_instruction(current)
-        return request.override(
-            system_message=self._append_instruction(request.system_message, instruction)
-        )
-
-    def _build_instruction(self, current: int) -> str:
-        remaining = max(0, self.max_iterations - current)
-        if self.rewrite_tool_name:
-            required_action = (
-                f"停止非必要的搜索和扩展分析，立即整理已有证据并尽快调用 "
-                f"{self.rewrite_tool_name} 实际修改当前模板。"
-                '调用时只传 replacements，标准格式为 '
-                '{"replacements":[{"old_text":"原文","new_text":"新内容"}]}；'
-                "字段名必须使用下划线且所有条目结构一致。"
-                "出现 tool call failed 或 ValidationError 时必须修正参数并立即重试。"
-                "不得只给出修改建议或下一步计划；找不到的内容按模板规则填写“未找到”。"
-                "只有写入工具明确返回成功后，才能读取并检查最终文档，然后结束任务。"
-            )
-        else:
-            required_action = (
-                "停止非必要的搜索和扩展分析，使用已有信息完成尚未完成的必要行为，"
-                "并尽快给出完整的最终结果。不得只描述下一步计划。"
-            )
-
-        if current >= self.max_iterations:
-            return (
-                f"这是本次运行允许的最后一次模型调用（{current}/{self.max_iterations}）。"
-                f"{required_action}"
-            )
-
-        return (
-            f"本次运行的模型调用预算已达到 {self.warning_ratio:.0%}："
-            f"当前第 {current}/{self.max_iterations} 次，之后最多还剩 {remaining} 次。"
-            f"{required_action}不要把模板修改或其他必要收尾行为留到迭代上限之后。"
-        )
-
-    def _append_instruction(
-        self,
-        system_message: BaseMessage | None,
-        instruction: str,
-    ) -> BaseMessage:
-        addition = f"\n\n## 当前迭代预算要求\n{instruction}"
-        if system_message is None:
-            from langchain_core.messages import SystemMessage
-
-            return SystemMessage(content=addition.lstrip())
-
-        content = getattr(system_message, "content", "")
-        if isinstance(content, str):
-            updated_content = content.rstrip() + addition
-        elif isinstance(content, list):
-            updated_content = [*content, {"type": "text", "text": addition.lstrip()}]
-        else:
-            updated_content = f"{content}{addition}"
-
-        if hasattr(system_message, "model_copy"):
-            return system_message.model_copy(update={"content": updated_content})
-        return system_message.copy(update={"content": updated_content})
-
-
+from uuid import uuid4
+from AIOralExamSystem.Prompt.base_prompt import BasePrompt
+from AIOralExamSystem.Prompt.contextmanager import ContextManager
+from AIOralExamSystem.Agent.Middleware import (
+    FinalizationBudgetMiddleware,
+    PromptHistorySyncMiddleware, PromptCompressionMiddleware,
+    ToolReasonOutputMiddleware, TOOL_REASON_PROMPT,
+)
+from AIOralExamSystem.Agent.tool_reason_registration import add_tool_call_reason
 
 
 class ToolPrintHandler(BaseCallbackHandler):
@@ -149,41 +51,60 @@ class ToolNameHandler(BaseCallbackHandler):
             self.callback(name)
 
 
-class ModelRoundProgressMiddleware(AgentMiddleware):
-    """Report main Agent model calls without counting tool-internal models."""
-
-    def __init__(self, callback: Callable[[str], None]):
-        super().__init__()
-        self.callback = callback
-
-    def wrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], ModelResponse],
-    ) -> ModelResponse:
-        self.callback("started")
-        response = handler(request)
-        self.callback("completed")
-        return response
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        self.callback("started")
-        response = await handler(request)
-        self.callback("completed")
-        return response
-
-
 class BaseAgent(BaseObject):
-    def __init__(self, name: str, model_settings: dict, thinking: bool = False, response_format: bool = False, temperature: float = 0.0, top_p = 1, show_tool_io: bool | None = None, tool_event_callback: Callable[[str], None] | None = None, model_round_callback: Callable[[str], None] | None = None):
+    def __init__(
+        self,
+        name: str,
+        model_settings: dict,
+        thinking: bool = False,
+        response_format: bool = False,
+        temperature: float = 0.0,
+        top_p: float = 1,
+        show_tool_io: bool | None = None,
+        tool_event_callback: Callable[[str], None] | None = None,
+        model_round_callback: Callable[[str], None] | None = None,
+        show_tool_reasons: bool = False,
+        tool_reason_callback: Callable[[str, str], None] | None = None,
+        tool_input_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
+        max_model_calls: int = 40,
+        finish_warning_at: int | None = None,
+        finalization_policy: str = "general",
+    ):
         super().__init__()
+        if type(max_model_calls) is not int or max_model_calls < 10:
+            raise ValueError("max_model_calls must be at least 10")
+        if finish_warning_at is None:
+            finish_warning_at = math.ceil(max_model_calls * 0.8)
+        if (type(finish_warning_at) is not int
+                or not 1 <= finish_warning_at <= max_model_calls - 2):
+            raise ValueError("finish_warning_at must be between 1 and max_model_calls - 2")
+        self.max_model_calls = max_model_calls
+        self.finish_warning_at = finish_warning_at
+        self.finalization_policy = finalization_policy
+        self.agent_id: int = self.id
         self._name = name
         self._model_round_callback = model_round_callback
+        self._show_tool_reasons = show_tool_reasons
+        self._tool_reason_callback = tool_reason_callback
+        self._tool_input_callback = tool_input_callback
         self.prompt_builder = getattr(self, "prompt_builder", None) or BasePrompt()
-        self.tools: List[BaseTool] = self.get_tools()
+        if show_tool_reasons:
+            self.prompt_builder.add_to_layer("context", {
+                "title": "工具调用原因", "content": TOOL_REASON_PROMPT,
+            })
+        self._context_manager: ContextManager | None = None
+        self._context_task_id: str | None = None
+        self._prompt_run_lock = asyncio.Lock()
+        self.last_run_context: dict | None = None
+        self._active_task: str | None = None
+        self._active_system_prompt: str | None = None
+        self._run_message_callback: Callable | None = None
+        raw_tools = self.get_tools()
+        self._raw_tools = raw_tools
+        self.tools: List[BaseTool] = (
+            [add_tool_call_reason(item) for item in raw_tools]
+            if show_tool_reasons else raw_tools
+        )
         if self.tools:
             tool_names = [t.name for t in self.tools]
             logger.info(f"[{self.__class__.__name__}] registered {len(self.tools)} tools: {tool_names}")
@@ -204,8 +125,13 @@ class BaseAgent(BaseObject):
         else:
             raise ValueError("model_api_key is required")
         model_params = {}
-        if not thinking:
+        configured_thinking = model_settings.get("thinking")
+        if isinstance(configured_thinking, dict):
+            model_params["thinking"] = configured_thinking
+        elif not thinking:
             model_params["thinking"] = {"type": "disabled"}
+        if model_settings.get("reasoning_effort"):
+            model_params["reasoning_effort"] = model_settings["reasoning_effort"]
         if response_format:
             model_params["response_format"] = {"type": "json_object"}
         
@@ -214,10 +140,11 @@ class BaseAgent(BaseObject):
         if self.get_response_format():
             self.model.with_structured_output(self.get_response_format())
         logger.info(f"model {model_name} init success")
+        middlewares = self._build_middlewares()
         self.agent = create_agent(
             self.model,
             tools=self.tools,
-            middleware=self._build_middlewares(model_settings),
+            middleware=middlewares,
             # response_format=self.get_response_format(),
         )
         callbacks = []
@@ -225,22 +152,16 @@ class BaseAgent(BaseObject):
             callbacks.append(ToolPrintHandler())
         if tool_event_callback is not None:
             callbacks.append(ToolNameHandler(tool_event_callback))
-        if callbacks:
-            self.agent = self.agent.with_config({
-                "callbacks": callbacks,
-            })
+        self._agent_callbacks = callbacks
         logger.info(f"agent {self._name} init success")
 
     
 
     async def run(self, **kwargs):
-        await self.start_heartbeat()
-        cleanup_in_wrapper = False
         try:
             ret = self.execute(**kwargs)
 
             if inspect.isasyncgen(ret):
-                cleanup_in_wrapper = True
                 return self._wrap_async_generator(ret)
 
             if inspect.isawaitable(ret):
@@ -255,23 +176,15 @@ class BaseAgent(BaseObject):
             logger.error(f"agent {self._name} run failed")
             return self._build_error_response(exc)
 
-        finally:
-            if not cleanup_in_wrapper:
-                await self.stop_heartbeat()
-        
     async def _wrap_async_generator(self, agen):
         try:
-            try:
-                async for chunk in agen:
-                    yield chunk
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error(f"agent {self._name} stream failed")
-                yield self._build_error_stream_chunk(exc)
-
-        finally:
-            await self.stop_heartbeat()
+            async for chunk in agen:
+                yield chunk
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(f"agent {self._name} stream failed")
+            yield self._build_error_stream_chunk(exc)
 
     def _build_error_response(self, exc: Exception) -> dict:
         payload = self._build_error_payload(exc)
@@ -330,48 +243,159 @@ class BaseAgent(BaseObject):
             extra_body= extra_body
         )
     
-    def _build_middlewares(self, model_settings: dict):
-        max_agent_model_calls = max(
-            1,
-            int(model_settings.get("max_agent_model_calls", 40) or 40),
-        )
-        finish_warning_ratio = float(
-            model_settings.get("finish_warning_ratio", 0.8) or 0.8
-        )
-        configured_rewrite_tool = str(
-            model_settings.get("finalization_tool_name", "rewriteDocument") or ""
-        ).strip()
-        registered_tool_names = {
-            str(getattr(tool, "name", "") or "") for tool in self.tools
-        }
-        rewrite_tool_name = (
-            configured_rewrite_tool
-            if configured_rewrite_tool in registered_tool_names
-            else None
-        )
-        middlewares = self.prompt_builder.build_compression_middlewares(
-            agent_name=self._name,
-            model=self.model,
-            model_settings=model_settings,
-        )
-        middlewares.extend((
-            ModelCallLimitMiddleware(
-                run_limit=max_agent_model_calls,
-                exit_behavior="end",
-            ),
+    def _build_middlewares(self):
+        middlewares = [
             FinalizationBudgetMiddleware(
                 agent_name=self._name,
-                max_iterations=max_agent_model_calls,
-                warning_ratio=finish_warning_ratio,
-                rewrite_tool_name=rewrite_tool_name,
+                max_iterations=self.max_model_calls,
+                warning_at=self.finish_warning_at,
+                finalization_policy=self.finalization_policy,
+                progress_callback=self._model_round_callback,
             ),
-        ))
-        if self._model_round_callback is not None:
-            middlewares.append(ModelRoundProgressMiddleware(self._model_round_callback))
+        ]
+        if self._show_tool_reasons:
+            middlewares.append(ToolReasonOutputMiddleware(
+                on_reason=self._tool_reason_callback,
+                on_call=self._tool_input_callback,
+            ))
+        middlewares.extend(self._additional_middlewares())
+        self._prompt_history_sync = PromptHistorySyncMiddleware(self)
+        middlewares.append(self._prompt_history_sync)
+        middlewares.append(PromptCompressionMiddleware(self, self._prompt_history_sync))
         return middlewares
 
-    def build_prompt_messages(self, task: str) -> list[dict[str, str]]:
-        return self.prompt_builder.build_messages(task)
+    def _additional_middlewares(self):
+        return []
+
+    def build_prompt_messages(
+        self, task: str, *, system_prompt: str | None = None
+    ) -> list[dict[str, str]]:
+        return self.prompt_builder.build_messages(task, system_prompt=system_prompt)
+
+    def bind_context(
+        self, manager: ContextManager, *, prompt_id: str, task_id: str | None = None,
+    ) -> None:
+        """Associate this invocation's prompt with one run-scoped context record."""
+        if not isinstance(self.prompt_builder, BasePrompt):
+            raise TypeError("context binding requires BasePrompt")
+        self.prompt_builder.bind_prompt_id(prompt_id)
+        self._context_manager = manager
+        self._context_task_id = task_id
+
+    def _save_prompt_context(self, task: str | None) -> None:
+        if self._context_manager is None or not isinstance(self.prompt_builder, BasePrompt):
+            return
+        self._context_manager.put(
+            self.prompt_builder.prompt_id,
+            {"prompt": self.prompt_builder.storage_snapshot(), "task": task},
+            agent_id=self.agent_id,
+            task_id=self._context_task_id,
+        )
+
+    async def ainvoke_prompt(
+        self, task: str, *, system_prompt: str | None = None,
+        config: dict | None = None,
+        token_callback: Callable | None = None,
+        message_callback: Callable | None = None,
+    ) -> dict:
+        """Run a task in one Agent invocation."""
+        return await self.ainvoke_managed(
+            None, task=task, system_prompt=system_prompt, config=config,
+            token_callback=token_callback, message_callback=message_callback,
+        )
+
+    async def ainvoke_managed(
+        self, messages: list | None, *, task: str | None = None,
+        system_prompt: str | None = None, config: dict | None = None,
+        token_callback: Callable | None = None,
+        message_callback: Callable | None = None,
+    ) -> dict:
+        """Invoke the Agent once; middleware updates context before model calls."""
+        run_config = dict(config or {})
+        async with self._prompt_run_lock:
+            if self._agent_callbacks:
+                run_config["callbacks"] = [
+                    *(run_config.get("callbacks") or []), *self._agent_callbacks,
+                ]
+            self.prompt_builder.begin_run()
+            self._active_task = task
+            self._active_system_prompt = system_prompt
+            if messages is None:
+                if task is None:
+                    raise ValueError("task is required when messages are not supplied")
+                messages = self.build_prompt_messages(task, system_prompt=system_prompt)
+            messages = convert_to_messages(messages)
+            messages = [
+                message if message.id else message.model_copy(update={"id": str(uuid4())})
+                for message in messages
+            ]
+            self._run_message_callback = message_callback
+            try:
+                result = await self._invoke_agent_once(
+                    {"messages": messages}, run_config, token_callback, message_callback,
+                )
+            finally:
+                self._run_message_callback = None
+                self._save_prompt_context(task)
+            self.last_run_context = {
+                "values": copy.deepcopy(result),
+                "prompt": self.prompt_builder.snapshot(),
+                "task": task,
+                "extra_system_prompt": system_prompt,
+                "agent": await self._agent_context_snapshot(),
+            }
+            return result
+
+    async def _invoke_agent_once(
+        self, value, config: dict, token_callback: Callable | None,
+        message_callback: Callable | None = None,
+    ):
+        if token_callback is None and message_callback is None:
+            return await self.agent.ainvoke(value, config=config)
+        if message_callback is not None and isinstance(value, dict):
+            for message in value.get("messages") or []:
+                message_callback(message)
+        result = None
+        modes = []
+        if token_callback is not None:
+            modes.append("messages")
+        if message_callback is not None:
+            modes.append("updates")
+        modes.append("values")
+        async for mode, payload in self.agent.astream(
+            value, config=config, stream_mode=modes,
+        ):
+            if mode == "messages" and token_callback is not None:
+                token, metadata = payload
+                token_callback(token, metadata)
+            elif mode == "updates" and message_callback is not None:
+                if not isinstance(payload, dict):
+                    continue
+                for update in payload.values():
+                    if not isinstance(update, dict):
+                        continue
+                    messages = update.get("messages") or []
+                    if not isinstance(messages, (list, tuple)):
+                        messages = [messages]
+                    for message in messages:
+                        if isinstance(message, BaseMessage) and not isinstance(message, RemoveMessage):
+                            message_callback(message)
+            elif mode == "values":
+                result = payload
+        if result is None:
+            raise RuntimeError("Agent stream returned no state")
+        return result
+
+    async def _agent_context_snapshot(self) -> dict:
+        """Subclasses can expose execution state held outside the graph."""
+        return {
+            "name": self._name,
+            "source": getattr(self, "source", None),
+        }
+
+    async def on_before_model(self, context: dict) -> None:
+        """Allow subclasses to refresh prompt context before each model call."""
+        return None
 
     def update_prompt_context(
         self,
@@ -387,3 +411,5 @@ class BaseAgent(BaseObject):
     
     def get_response_format(self):
         return None
+
+

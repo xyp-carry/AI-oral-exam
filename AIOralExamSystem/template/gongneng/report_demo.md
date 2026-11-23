@@ -37,7 +37,7 @@
 ### 3.5 文档相关评价
 - 评级：[FIELD:doc_rating | type:enum(优,良,中,差) | source:llm_judge | rubric:doc]
 - 理由：[FIELD:doc_rating_reason]
-- 真实性异常标记：[FIELD:doc_auth anomaly | 备注：若真实性异常，强制 doc_rating=差]
+- 真实性异常标记：[FIELD:doc_auth_anomaly | 备注：若真实性异常，强制 doc_rating=差]
 
 ## 四、代码相关
 

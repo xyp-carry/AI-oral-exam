@@ -48,18 +48,16 @@ class EventContext:
     """事件上下文，用于在事件传递中携带通用监控信息。
 
     所有通过 BaseObject 触发的事件都会附带此上下文，便于下游 handler
-    获取当前对象的心跳、资源使用等运行时状态。
+    获取当前对象的资源使用等运行时状态。
 
     特殊信息可由具体事件继承并扩展，但以下字段为通用基础字段：
         timestamp (float): 事件触发时的 Unix 时间戳（秒）。
-        heartbeat (float): 对象当前心跳时间戳，可用于判断对象是否存活。
         resource_usage (Dict[str, Any]): 个体资源使用情况，如 CPU、内存等。
         metadata (Dict[str, Any]): 额外的通用元数据，供扩展使用。
 
     """
 
     timestamp: float = field(default_factory=time.time)
-    heartbeat: float = field(default_factory=time.time)
     resource_usage: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -91,11 +89,8 @@ class BaseObject(ABC):
         # event tasks still being executed.
         self._event_tasks = set()
 
-        # Event context for carrying heartbeat and resource usage information.
+        # Event context for carrying resource usage information.
         self._event_context = EventContext()
-        self._heartbeat_interval: float = 5.0
-        self.show_heartbeat: bool = False
-        self._heartbeat_task: Optional[asyncio.Task] = None
         self._resource_collectors: List[Callable[[], Dict[str, Any]]] = []
 
     @property
@@ -121,10 +116,8 @@ class BaseObject(ABC):
 
         This method should be called when the object is no longer needed.
         It waits for all currently executing event handler tasks to finish
-        before returning. Also stops the heartbeat loop if running.
+        before returning.
         """
-        await self.stop_heartbeat()
-
         if self._event_tasks:
             event_names, tasks = zip(*self._event_tasks)
             # logger.debug(f"{self}: waiting on event handlers to finish {list(event_names)}...")
@@ -176,7 +169,7 @@ class BaseObject(ABC):
     async def _call_event_handler(self, event_name: str, *args, **kwargs):
         """Call all registered handlers for the specified event.
 
-        自动将当前 event_context 注入到 kwargs 中，供 handler 获取心跳和资源信息。
+        自动将当前 event_context 注入到 kwargs 中，供 handler 获取资源信息。
 
         Args:
             event_name: The name of the event to trigger.
@@ -186,7 +179,7 @@ class BaseObject(ABC):
         if event_name not in self._event_handlers:
             return
 
-        # Inject event_context so handlers can access heartbeat/resource info.
+        # Inject event_context so handlers can access resource info.
         kwargs.setdefault("event_context", self._event_context)
 
         event_handler = self._event_handlers[event_name]
@@ -283,7 +276,7 @@ class BaseObject(ABC):
         return result
 
     # ------------------------------------------------------------------
-    # Event context utilities (heartbeat & resource usage)
+    # Event context utilities (resource usage)
     # ------------------------------------------------------------------
 
     @property
@@ -291,62 +284,9 @@ class BaseObject(ABC):
         """获取当前对象的事件上下文。
 
         Returns:
-            EventContext: 包含心跳、资源使用等运行时信息。
+            EventContext: 包含资源使用等运行时信息。
         """
         return self._event_context
-
-    def update_heartbeat(self):
-        """手动更新心跳时间戳。
-
-        通常在对象执行关键操作时调用，也可由自动心跳任务定期调用。
-        """
-        # self._event_context.heartbeat = time.time()
-        logger.debug(f"{self}: heartbeat")
-
-    def set_heartbeat_interval(self, interval: float):
-        """设置自动心跳间隔。
-
-        Args:
-            interval: 心跳间隔秒数，必须大于 0。
-        """
-        if interval <= 0:
-            raise ValueError("heartbeat interval must be greater than 0")
-        self._heartbeat_interval = interval
-
-    async def start_heartbeat(self):
-        """启动自动心跳任务。
-
-        该任务会在后台定期更新 heartbeat 字段，直到调用 stop_heartbeat 或 cleanup。
-        """
-        if self._heartbeat_task is not None and not self._heartbeat_task.done():
-            logger.warning(f"{self}: heartbeat task already running")
-            return
-        
-        self.task_start_time = time.time()
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
-        logger.info(f"{self}: heartbeat started (interval={self._heartbeat_interval}s)")
-
-    async def _heartbeat_loop(self):
-        """后台心跳循环，定期更新 heartbeat 时间戳。"""
-        while True:
-            try:
-                await asyncio.sleep(self._heartbeat_interval)
-                if self.show_heartbeat:
-                    self.update_heartbeat()
-            except asyncio.CancelledError:
-                logger.debug(f"{self}: heartbeat loop cancelled")
-                break
-
-    async def stop_heartbeat(self):
-        """停止自动心跳任务。"""
-        if self._heartbeat_task is not None and not self._heartbeat_task.done():
-            self._heartbeat_task.cancel()
-            try:
-                await self._heartbeat_task
-            except asyncio.CancelledError:
-                pass
-            self._heartbeat_task = None
-            logger.info(f"{self}: heartbeat stopped and the task run {time.time() - self.task_start_time}s")
 
     def register_resource_collector(self, collector: Callable[[], Dict[str, Any]]):
         """注册资源采集函数。
