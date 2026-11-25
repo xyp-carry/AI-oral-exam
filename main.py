@@ -49,7 +49,6 @@ from OralService.CAnswerBoundaryProcessor import CAnswerBoundaryProcessor
 from OralService.OralSTTService import STTServicer
 from OralService.OralinterviewServiceB import InterviewServiceB
 from OralService.OralinterviewServiceC import InterviewServiceC
-from config import get_settings
 from server import main
 from tts import TTSFrameProcessor, create_tts_backend_from_binding
 
@@ -397,14 +396,10 @@ app.state.exam_pipeline_registry = active_exam_pipelines
 app = exam_routes(app, args)
 app = llm_routes(app, args)
 
-# Validate required settings during startup, as before.
-settings = get_settings()
-
 
 async def serve_app(app, args):
     config = uvicorn.Config(
-        app, host="0.0.0.0", port=args.port,
-        ssl_keyfile="./key.pem", ssl_certfile="./cert.pem",
+        app, host=args.host, port=args.port,
     )
     server = uvicorn.Server(config)
     await server.serve()

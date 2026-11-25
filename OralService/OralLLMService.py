@@ -17,26 +17,31 @@ from AIOralExamSystem.Agent.Interviewer import InterviewerAgent
 from AIOralExamSystem.Exam.Judger import JudgerAgent, MainJudgerAgent
 
 import asyncio
-from config import get_settings
 import json
 import re
 
 
 class LLMService(FrameProcessor):
+    """Legacy interview flow using model settings supplied by the caller."""
+
     def __init__(
         self,
         current_user: dict,
         history: List[Dict[str, str]] = [],
+        *,
+        interviewer_settings: dict,
+        judge_a_settings: dict,
+        judge_b_settings: dict,
+        main_judger_settings: dict,
     ):
         super().__init__()
         self.history: List[Dict[str, str]] = history
         self.nickname = current_user['nickname']
         self.task_queue = asyncio.Queue()
-        settings = get_settings()
-        self.interviewer = InterviewerAgent(settings.model_dump(mode="json"), current_user['uuid'])
-        self.juderA = JudgerAgent({"model_name": settings.deepseek_model,"model_url":settings.deepseek_url,"model_api_key":settings.deepseek_api_key}, current_user['uuid'])
-        self.juderB = JudgerAgent({"model_name": settings.kimi_model,"model_url":settings.kimi_url,"model_api_key":settings.kimi_api_key}, current_user['uuid'],temperature=0.6)
-        self.main_judger = MainJudgerAgent({"model_name": settings.model_name,"model_url":settings.model_url,"model_api_key":settings.model_api_key}, current_user['uuid'], thinking=True, response_format=True,temperature=0)
+        self.interviewer = InterviewerAgent(interviewer_settings, current_user['uuid'])
+        self.juderA = JudgerAgent(judge_a_settings, current_user['uuid'])
+        self.juderB = JudgerAgent(judge_b_settings, current_user['uuid'], temperature=0.6)
+        self.main_judger = MainJudgerAgent(main_judger_settings, current_user['uuid'], thinking=True, response_format=True, temperature=0)
         
     def add_user_msg(self, text: str):
         """记录用户说的话"""

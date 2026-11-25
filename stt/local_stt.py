@@ -1,10 +1,13 @@
 import asyncio
 from datetime import datetime
+import os
 import shutil
 import subprocess
 import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from loguru import logger
 
 def _save_audio_file(audio: bytes, filename: str, sample_rate: int, channels: int) -> None:
     with wave.open(filename, 'wb') as wav:
@@ -105,6 +108,7 @@ class LocalStreamingSTTService:
         self.vad_chunk_ms = vad_chunk_ms
         self.sample_width = sample_width
         self.transcribe_on_speech_end = transcribe_on_speech_end
+        self.log_transcripts = os.getenv("STT_LOG_TRANSCRIPTS", "false") == "true"
         self.save_audio_segments = save_audio_segments
         if self.save_audio_segments:
             self.audio_save_dir: Optional[Path] = Path(audio_save_dir or 'recordings/funasr')
@@ -296,6 +300,11 @@ class LocalStreamingSTTService:
         text = await self._transcribe_audio(audio, sample_rate, channels)
         if not text:
             return None
+        if self.log_transcripts and text.strip():
+            logger.info(
+                "STT 转写文字 (分段 {}，原因 {}，最终段 {}): {}",
+                segment_index, reason, is_final, text,
+            )
         return {
             'type': 'text',
             'text': text,

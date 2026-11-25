@@ -6,6 +6,7 @@ FastAPI 主应用：用户注册、登录、状态管理 API。
 """
 
 import asyncio
+import os
 from contextlib import suppress
 
 from fastapi import FastAPI, Depends, HTTPException, status, Request, Response
@@ -40,10 +41,14 @@ def auth(app, args):
     teacher_code_limiter = FailedCodeLimiter()
 
     origins = [
-        "http://localhost:5173" ,  # 您的前端地址
-        "http://127.0.0.1:5173" ,
-        # 如果有其他前端地址也添加在这里
+        origin.strip().rstrip("/")
+        for origin in os.getenv(
+            "CORS_ALLOW_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+        ).split(",")
+        if origin.strip()
     ]
+    if "*" in origins:
+        raise ValueError("CORS_ALLOW_ORIGINS must list explicit origins when using login cookies")
     # CORS 中间件（允许前端跨域访问）
     app.add_middleware(
         CORSMiddleware,
@@ -593,7 +598,4 @@ def auth(app, args):
 #  启动入口
 # ═══════════════════════════════════════════
 
-# if __name__ == "__main__":
-#     import uvicorn
-#     uvicorn.run(app, host="0.0.0.0", port=11024, ssl_keyfile="./key.pem",      # 私钥路径
-#         ssl_certfile="./cert.pem")     # 证书路径)
+# Start the complete HTTP application with: python main.py --host 127.0.0.1 --port 7860

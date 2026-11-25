@@ -319,6 +319,34 @@ class InterviewServiceC(FrameProcessor):
             logger.error("C-mode generated-question polling failed")
 
     async def push_exam_event(self, event: Mapping[str, Any]) -> None:
+        if self.mode == "C":
+            event_type = self._event_type(event)
+            if event_type == "answer_received":
+                return
+            if event_type == "judgement_error":
+                logger.warning(
+                    "C 模式回答修正失败，前端不会收到 userSpeakByAI: question_id={}, error={}",
+                    event.get("question_id"), event.get("error") or "JUDGING_FAILED",
+                )
+                return
+            if event_type == "judgement_update":
+                result = event.get("result") or {}
+                text = str(result.get("fixed_text") or result.get("corrected_text") or "").strip()
+                if text:
+                    await self.push_frame(
+                        OutputTransportMessageFrame(message={"type": "userSpeakByAI", "text": text}),
+                        FrameDirection.DOWNSTREAM,
+                    )
+                    logger.debug(
+                        "C 模式修正文字已提交传输: question_id={}, chars={}",
+                        event.get("question_id"), len(text),
+                    )
+                else:
+                    logger.warning(
+                        "C 模式回答修正结果没有文字，未发送 userSpeakByAI: question_id={}",
+                        event.get("question_id"),
+                    )
+                return
         event = self.public_exam_event(event)
         if event is None:
             return

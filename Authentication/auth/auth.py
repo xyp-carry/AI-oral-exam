@@ -4,14 +4,17 @@ auth.py
 密码哈希、Cookie 签名生成、会话管理等安全相关功能。
 """
 
+import os
 import secrets
 from datetime import datetime, timedelta
 from passlib.context import CryptContext
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from fastapi import HTTPException, status, Request, Response
 from fastapi.responses import JSONResponse
+from dotenv import load_dotenv
 from Authentication.database import db
 
+load_dotenv()
 
 # ──────────────── 密码哈希 ────────────────
 
@@ -57,8 +60,16 @@ def generate_session_token() -> str:
 
 COOKIE_NAME = "session_token"
 COOKIE_PATH = "/"
-COOKIE_SECURE = True
-COOKIE_SAMESITE = "none"
+# HTTP development uses Lax cookies; HTTPS gateways can enable Secure cookies.
+_cookie_secure = os.getenv("AUTH_COOKIE_SECURE", "false").strip().lower()
+if _cookie_secure not in {"true", "false", "1", "0"}:
+    raise ValueError("AUTH_COOKIE_SECURE must be true, false, 1, or 0")
+COOKIE_SECURE = _cookie_secure in {"true", "1"}
+COOKIE_SAMESITE = os.getenv("AUTH_COOKIE_SAMESITE", "lax").strip().lower()
+if COOKIE_SAMESITE not in {"lax", "strict", "none"}:
+    raise ValueError("AUTH_COOKIE_SAMESITE must be lax, strict, or none")
+if COOKIE_SAMESITE == "none" and not COOKIE_SECURE:
+    raise ValueError("SameSite=None requires AUTH_COOKIE_SECURE=true and a browser-facing HTTPS URL")
 
 def set_auth_cookie(response: Response, token: str, remember_me: bool = False) -> None:
     """
@@ -72,8 +83,8 @@ def set_auth_cookie(response: Response, token: str, remember_me: bool = False) -
         value=signed_token,
         max_age=max_age,
         httponly=True,       # 禁止 JS 访问，防止 XSS
-        secure=COOKIE_SECURE,  # 生产环境设为 True（HTTPS）
-        samesite=COOKIE_SAMESITE,  # 防止 CSRF
+        secure=COOKIE_SECURE,
+        samesite=COOKIE_SAMESITE,
         path=COOKIE_PATH,
     )
 
