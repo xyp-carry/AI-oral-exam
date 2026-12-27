@@ -1,5 +1,4 @@
 import asyncio
-import json
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
@@ -8,6 +7,7 @@ from AIOralExamSystem.Agent.CAnswerJudgementAgent import CAnswerJudgementRunner
 from AIOralExamSystem.Agent.CFollowupQuestionAgent import CFollowupQuestionRunner
 from AIOralExamSystem.Agent.CQuestionEvaluationAgent import CQuestionEvaluationRunner
 from AIOralExamSystem.Exam.QAmanager import QAmanager
+from AIOralExamSystem.Exam.exam_runtime import safe_write_json
 from AIOralExamSystem.Graph.agent_response import question_value
 
 
@@ -155,13 +155,7 @@ class ExamCFlow:
     def _save_exam_record(self) -> None:
         if self.exam_record_path is None:
             return
-        self.exam_record_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = self.exam_record_path.with_suffix(".json.tmp")
-        temporary_path.write_text(
-            json.dumps(self.exam_record, ensure_ascii=False, indent=2, default=str),
-            encoding="utf-8",
-        )
-        temporary_path.replace(self.exam_record_path)
+        safe_write_json(self.exam_record_path, self.exam_record)
 
     async def run(self, event: Dict[str, Any]) -> List[Dict[str, Any]]:
         self._collect_finished_generation_tasks()
@@ -282,12 +276,11 @@ class ExamCFlow:
                 question, self.qa_manager.get_current_answer_state()
             )
             if evaluation.get("status") != "done":
-                self.qa_manager.reopen_answer(current_id)
                 return messages + [{
                     "type": "question_evaluation_error",
                     "question_id": current_id,
                     "error": evaluation.get("error") or "QUESTION_EVALUATION_FAILED",
-                    "retryable": True,
+                    "retryable": False,
                 }]
             messages.append(self._apply_probe_score(current_id, evaluation))
             evaluation["result"]["score"] = float(self.exam_state.probe_score)
@@ -322,7 +315,12 @@ class ExamCFlow:
                 "status": "done",
                 "result": deepcopy(stored.get("question_evaluation_json") or {}),
             }
-        result = await self.qa_manager.evaluate_answer(question_id, answer)
+        try:
+            result = await self.qa_manager.evaluate_answer(question_id, answer)
+        except Exception as exc:
+            result = {"status": "error", "error": str(exc) or "QUESTION_EVALUATION_FAILED"}
+        if not isinstance(result, Mapping):
+            result = {"status": "error", "error": "QUESTION_EVALUATION_INVALID"}
         if result.get("status") == "done":
             self.question_evaluation_errors = [
                 item for item in self.question_evaluation_errors
@@ -939,7 +937,7 @@ class ExamCFlow:
         self.question_generation_seq += 1
         generation_id = f"c_followup_{followup_kind}_{self.question_generation_seq:08d}"
         task = asyncio.create_task(
-            self.qa_manager.generate_followup(
+            self._generate_followup(
                 generation_id=generation_id,
                 question_id=source_question_id,
                 answer=dict(answer),
@@ -953,13 +951,45 @@ class ExamCFlow:
             "generation_focus": generation_focus,
             "followup_kind": followup_kind,
         }
+
         self.pending_question_tasks[generation_id] = task
         self.pending_question_meta[generation_id] = meta
+        task.add_done_callback(lambda completed: self._generation_completed(completed, meta))
         return {
             "type": event_type,
             **meta,
             "question_id": source_question_id,
         }
+
+    async def _generate_followup(self, **kwargs):
+        try:
+            return await asyncio.wait_for(self.qa_manager.generate_followup(**kwargs), timeout=60.0)
+        except asyncio.TimeoutError:
+            return {"status": "error", "error": "FOLLOWUP_GENERATION_TIMEOUT"}
+
+    def _generation_completed(self, task, meta):
+        if task.cancelled():
+            return
+        try:
+            result = task.result()
+        except Exception as exc:
+            result = {"status": "error", "error": str(exc)}
+        observer = getattr(self, "record_event", None)
+        if observer is not None:
+            observer("generation_result", {**meta, "result": result})
+        if (not isinstance(result, Mapping) or result.get("status") != "done"
+                or not isinstance(result.get("question"), Mapping)):
+            callback = getattr(self, "failure_callback", None)
+            if callback is not None:
+                callback({"type": "followup_generation_error", **meta,
+                          "error": result.get("error", "GENERATED_QUESTION_REQUIRED")
+                          if isinstance(result, Mapping) else "INVALID_GENERATION_RESULT"})
+
+    def _record_generation_error(self, result):
+        self.generation_errors.append(result)
+        callback = getattr(self, "failure_callback", None)
+        if callback is not None:
+            callback({"type": "followup_generation_error", **result})
 
     def _candidate_generation_exists(self, source_question_id: str, followup_kind: str) -> bool:
         for meta in self.pending_question_meta.values():
@@ -991,7 +1021,7 @@ class ExamCFlow:
             try:
                 result = task.result()
             except asyncio.CancelledError:
-                result = {"status": "error", "error": "GENERATION_CANCELLED"}
+                continue
             except Exception as exc:
                 result = {"status": "error", "error": str(exc)}
             result = (
@@ -1001,7 +1031,7 @@ class ExamCFlow:
             result.update({key: value for key, value in meta.items() if key not in result})
             result["generation_id"] = generation_id
             if result.get("status") != "done":
-                self.generation_errors.append(result)
+                self._record_generation_error(result)
                 continue
 
             raw_question = result.pop("question", None)
@@ -1009,7 +1039,7 @@ class ExamCFlow:
             kind = str(result.get("followup_kind") or "")
             if not isinstance(raw_question, Mapping):
                 result.update(status="error", error="GENERATED_QUESTION_REQUIRED")
-                self.generation_errors.append(result)
+                self._record_generation_error(result)
                 continue
             if (
                 source_id != self.exam_state.current_question_id
@@ -1033,7 +1063,7 @@ class ExamCFlow:
                 saved = self.qa_manager.add_prepared_question(kind, question)
             except ValueError as exc:
                 result.update(status="error", error=str(exc))
-                self.generation_errors.append(result)
+                self._record_generation_error(result)
                 continue
             result["question_reason"] = saved["question_reason"]
             self._record_prepared_question(source_id, generation_id, kind, saved)
@@ -1090,22 +1120,6 @@ class ExamCFlow:
             return [{"type": "waiting", "reason": "answer_not_finished"}]
         messages = self._generation_status_messages(current_id)
         if messages:
-            if any(
-                self._event_type(message) == "followup_generation_error"
-                for message in messages
-            ):
-                messages.append(
-                    self._probe_completed_message(
-                        current_id,
-                        "followup_generation_error",
-                    )
-                )
-                messages.extend(
-                    self._complete_current_root_after_probe(
-                        current_id,
-                        "followup_generation_error",
-                    )
-                )
             return messages
         return [{"type": "waiting", "reason": "no_generated_question"}]
 

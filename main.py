@@ -40,6 +40,7 @@ from AIOralExamSystem.Exam.Examdata.exam_activity_repository import (
     renew_exam_session,
 )
 from AIOralExamSystem.Exam.exam_pipeline_registry import ExamPipelineRegistry
+from AIOralExamSystem.Exam.exam_runtime import ExamCloseController
 from AIOralExamSystem.Tool.rag.data_tool import InsertTool
 from AIOralExamSystem.url import exam_routes
 from Authentication.auth import get_current_user
@@ -213,14 +214,14 @@ async def _build_exam_user(
 # --- Audio pipeline construction ---
 
 
-def _create_tts_processor(
+async def _create_tts_processor(
     exam_id: str, exam_type: str, judge_config: dict
 ) -> TTSFrameProcessor:
     safe_exam_id = "".join(
         char if char.isalnum() or char in "-_" else "_" for char in exam_id
     ).strip("_") or "unknown"
     return TTSFrameProcessor(
-        create_tts_backend_from_binding(judge_config.get("tts")),
+        await asyncio.to_thread(create_tts_backend_from_binding, judge_config.get("tts")),
         output_sample_rate=32000,
         recordings_dir=(
             Path(__file__).resolve().parent
@@ -257,10 +258,15 @@ def _build_pipeline_task(
         LLMContext(), user_params=LLMUserAggregatorParams(),
     )
     pipeline_steps = [transport.input(), user_aggregator, STT_server]
+    STT_server.archive = interviewer.archive
+    interviewer.stt_service = STT_server
     if exam_type in {"B", "C"}:
-        pipeline_steps.append(CAnswerBoundaryProcessor())
+        interviewer.answer_boundary = CAnswerBoundaryProcessor()
+        pipeline_steps.append(interviewer.answer_boundary)
     pipeline_steps.append(interviewer)
     if tts_processor is not None:
+        tts_processor.archive = interviewer.archive
+        interviewer.tts_processor = tts_processor
         pipeline_steps.append(tts_processor)
     pipeline_steps.extend([assistant_aggregator, transport.output(), audiobuffer])
     return PipelineTask(
@@ -335,13 +341,15 @@ async def run_bot(
         print(startup_error)
 
     heartbeat_task = None
+    close_controller = None
+    interviewer = None
     try:
         history: List[Dict[str, str]] = []
         STT_server = STTServicer(exam_user, history)
         tts_processor = None
         if startup_error is None:
             try:
-                tts_processor = _create_tts_processor(
+                tts_processor = await _create_tts_processor(
                     exam_id, exam_type, judge_config or {}
                 )
             except Exception as exc:
@@ -355,8 +363,14 @@ async def run_bot(
             transport, exam_type, STT_server, interviewer, tts_processor
         )
         runner = PipelineRunner(handle_sigint=runner_args.handle_sigint)
+        close_controller = ExamCloseController(
+            task, interviewer.prepare_cancel, interviewer.cleanup_after_cancel,
+        )
+        interviewer.close_callback = close_controller.request_close
+        interviewer.finish_callback = task.stop_when_done
         if pipeline_registered:
             active_exam_pipelines.bind_task(pipeline_id, task)
+            active_exam_pipelines.bind_close_handler(pipeline_id, close_controller.close)
             heartbeat_task = asyncio.create_task(
                 _keep_exam_session_active(
                     exam_id, exam_run_token, pipeline_id, owner_id, task
@@ -364,20 +378,29 @@ async def run_bot(
             )
         await runner.run(task)
     finally:
-        if heartbeat_task is not None:
-            heartbeat_task.cancel()
-            try:
-                await heartbeat_task
-            except asyncio.CancelledError:
-                pass
         try:
-            if exam_run_token is not None:
-                await end_exam_session(
-                    exam_id, exam_run_token, pipeline_id, owner_id
-                )
+            if close_controller is not None and close_controller.close_task is not None:
+                await asyncio.shield(close_controller.close_task)
+            if interviewer is not None:
+                if interviewer.persistence_tasks:
+                    await asyncio.gather(*list(interviewer.persistence_tasks), return_exceptions=True)
+                await interviewer.persist_local_snapshot()
+                await interviewer.cleanup_after_cancel()
         finally:
-            if pipeline_registered:
-                active_exam_pipelines.unregister(pipeline_id)
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+            try:
+                if exam_run_token is not None:
+                    await end_exam_session(
+                        exam_id, exam_run_token, pipeline_id, owner_id
+                    )
+            finally:
+                if pipeline_registered:
+                    active_exam_pipelines.unregister(pipeline_id)
 
 
 async def bot(runner_args: RunnerArguments, exam_info: dict, current_user: dict):
@@ -452,9 +475,7 @@ async def get_chunks(
 # Stop the current user's running oral exams.
 @app.post("/close")
 async def close(current_user: dict = Depends(get_current_user)):
-    for task in active_exam_pipelines.tasks_for_user(current_user["uuid"]):
-        await task.cancel()
-        await task.cleanup()
+    await active_exam_pipelines.close_for_user(current_user["uuid"])
 
 if __name__ == "__main__":
     asyncio.run(serve_app(app, args))

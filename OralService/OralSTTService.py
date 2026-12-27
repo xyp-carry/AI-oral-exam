@@ -1,3 +1,5 @@
+import asyncio
+
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.frames.frames import (
     Frame,
@@ -23,6 +25,8 @@ class STTServicer(FrameProcessor):
     ):
         super().__init__()
         self.initialize()
+        self.archive = None
+        self.accepting_audio = True
         self.Framelist = []
         self.current_user = current_user or {}
         self.exam_type = str(self.current_user.get("exam_type") or "").strip().upper()
@@ -44,8 +48,12 @@ class STTServicer(FrameProcessor):
                 return
 
         if isinstance(frame, InputAudioRawFrame):
-            if not self.should_process_audio():
+            if not self.accepting_audio or not self.should_process_audio():
                 return
+
+            if self.archive is not None:
+                await asyncio.to_thread(self.archive.record_audio, frame.audio,
+                                        frame.sample_rate, frame.num_channels)
 
             events = await self.streaming_stt.feed_audio(
                 frame.audio,
@@ -72,6 +80,8 @@ class STTServicer(FrameProcessor):
         direction: FrameDirection,
     ) -> bool:
         message = frame.message or {}
+        if not self.accepting_audio:
+            return message.get("type") != "cancelled_ack"
         signal = message.get("message")
 
         if signal == "mic_on":
@@ -99,6 +109,8 @@ class STTServicer(FrameProcessor):
         if message.get("type") == "user-text":
             data = message.get("data") if isinstance(message.get("data"), dict) else {}
             text = str(data.get("text") or message.get("text") or "")
+            if self.archive is not None:
+                self.archive.record("user_text", {"text": text})
             if self.requires_mic_window:
                 if text.strip():
                     self.history.append({"role": "user", "content": text.strip()})
@@ -158,6 +170,8 @@ class STTServicer(FrameProcessor):
             return
 
         self.history.append({"role": "user", "content": text})
+        if self.archive is not None:
+            self.archive.record("transcript", {"source": input_source, "text": text})
         if input_source == "text":
             await self.push_frame(
                 InputTransportMessageFrame(message={"type": "stt-input-source", "data": {"source": "text"}}),

@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 from html import escape
 from typing import Any, Dict, Mapping, Optional
 
@@ -9,6 +10,7 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     LLMTextFrame,
     OutputTransportMessageFrame,
+    OutputTransportMessageUrgentFrame,
     StartFrame,
     TTSSpeakFrame,
 )
@@ -26,9 +28,9 @@ from AIOralExamSystem.Graph.ExamC import ExamCFlow
 from AIOralExamSystem.message.session import ExamMessageSession
 from AIOralExamSystem.Exam.CFinalReview import CFinalReviewService
 from AIOralExamSystem.Exam.Examdata.final_review_repository import get_final_review
-from AIOralExamSystem.Exam.Examdata.c_question_repository import save_c_exam_questions
 from AIOralExamSystem.Exam.Examdata.c_score_repository import initialize_c_score_limits
 from OralService.CAnswerBoundaryProcessor import CAnswerEventFrame
+from AIOralExamSystem.Exam.exam_runtime import LocalExamArchive
 
 class InterviewServiceC(FrameProcessor):
     """Run the C-mode exam session and publish its output."""
@@ -58,6 +60,23 @@ class InterviewServiceC(FrameProcessor):
         self.final_review_task: Optional[asyncio.Task] = None
         self.terminal_sent = False
         self.exam_user_id = ""
+        self.archive = LocalExamArchive(self.exam_id, self.mode)
+        self.close_callback = None
+        self.finish_callback = None
+        self.closing = False
+        self.cancel_reason = None
+        self.cancel_detail = ""
+        self.cancel_ack = asyncio.Event()
+        self.cancel_event_id = None
+        self.cancel_ack_timeout = 1.0
+        self.answer_boundary = None
+        self.stt_service = None
+        self.tts_processor = None
+        self.deferred_terminal = None
+        self.final_review_result = None
+        self.persistence_tasks = set()
+        self._cleanup_lock = asyncio.Lock()
+        self._cancel_snapshot = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -101,6 +120,14 @@ class InterviewServiceC(FrameProcessor):
     async def handle_input_message(self, frame: InputTransportMessageFrame) -> bool:
         message = frame.message or {}
         event_type = str(message.get("type") or message.get("message") or "").strip()
+        if event_type == "cancelled_ack":
+            data = message.get("data") if isinstance(message.get("data"), Mapping) else message
+            if (self.cancel_event_id and data.get("event_id") == self.cancel_event_id
+                    and data.get("exam_id") == self.exam_id):
+                self.cancel_ack.set()
+            return True
+        if self.closing:
+            return True
         if event_type == "finish":
             await self.ensure_exam_graph()
             if self.exam_graph is not None:
@@ -111,7 +138,7 @@ class InterviewServiceC(FrameProcessor):
         return False
 
     async def handle_answer_event(self, frame: CAnswerEventFrame) -> None:
-        if self.startup_failed or self.pending_final_review is not None or self.final_review_ready:
+        if self.closing or self.startup_failed or self.pending_final_review is not None or self.final_review_ready:
             return
         if frame.kind == "error":
             await self.push_exam_event({
@@ -172,7 +199,11 @@ class InterviewServiceC(FrameProcessor):
                 flow, self.final_review_service = await self.build_exam_flow(
                     course_id, exam_item_id, user_id
                 )
-                self.exam_graph = ExamMessageSession(flow=flow, exam_id=self.exam_id)
+                flow.failure_callback = self.on_flow_failure
+                flow.record_event = self.archive.record
+                self.exam_graph = ExamMessageSession(
+                    flow=flow, exam_id=self.exam_id, observer=self.archive.record,
+                )
                 await self.exam_graph.start()
                 self.exam_output_task = asyncio.create_task(self.consume_exam_output())
                 await self.exam_graph.handle_message({"type": "start"})
@@ -218,18 +249,27 @@ class InterviewServiceC(FrameProcessor):
 
     async def consume_exam_output(self) -> None:
         try:
-            while self.exam_graph is not None:
+            while self.exam_graph is not None and not self.closing:
                 event = await self.exam_graph.output_queue.get()
                 await self.handle_exam_event(dict(event or {}))
-                if self._event_type(event) in {"closed", "finished"}:
+                if self.terminal_sent or self.closing:
                     return
         except asyncio.CancelledError:
             pass
-        except Exception:
-            logger.error("C-mode output consumer failed")
+        except Exception as exc:
+            logger.exception("Exam output consumer failed")
+            self.request_cancel("QUESTION_OUTPUT_FAILED", str(exc))
 
     async def handle_exam_event(self, event: Dict[str, Any]) -> None:
+        if self.closing:
+            return
         event_type = self._event_type(event)
+        if event_type in {"followup_generation_error", "question_evaluation_error"}:
+            self.on_flow_failure(event)
+            return
+        if event_type in {"finished", "closed"} and self.pending_final_review is not None:
+            self.deferred_terminal = dict(event)
+            return
         if event_type == "final_review":
             await self.publish_final_review(event)
             return
@@ -238,17 +278,11 @@ class InterviewServiceC(FrameProcessor):
                 return
             self.terminal_sent = True
             await self.send_answer_control("stop")
-        if event_type == "question_evaluation_error":
-            await self.send_answer_control(
-                "retry_confirmation", str(event.get("question_id") or ""),
-            )
         if event_type in {"question", "generated_question_ready"}:
             question = event.get("question") if isinstance(event.get("question"), Mapping) else {}
             self.current_question_id = str(question.get("question_id") or "")
             await self.send_answer_control("question_start", self.current_question_id)
         await self.push_exam_event(event)
-        if event_type == "question_evaluation_error":
-            return
         if event_type == "question":
             await self.speak_question(question)
             return
@@ -260,11 +294,14 @@ class InterviewServiceC(FrameProcessor):
         if event_type in {"followup_generation_started", "followup_generation_pending"}:
             self.start_followup_polling()
             return
-        if event_type in {"followup_generation_error", "question_probe_completed", "closed", "finished"}:
+        if event_type in {"question_probe_completed", "closed", "finished"}:
             self._cancel(self.followup_poll_task)
             self.followup_poll_task = None
         if event_type in {"closed", "finished"}:
-            await self.push_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+            if self.finish_callback is not None:
+                await self.finish_callback()
+            else:
+                await self.push_frame(EndFrame(), FrameDirection.DOWNSTREAM)
             if self.exam_output_task is not asyncio.current_task():
                 self._cancel(self.exam_output_task)
 
@@ -273,11 +310,14 @@ class InterviewServiceC(FrameProcessor):
             return
         if self.final_review_task is not None and not self.final_review_task.done():
             return
-        await self.send_answer_control("stop")
-        await save_c_exam_questions(
-            self.exam_id, self.exam_user_id, event["review"]
-        )
-        self.pending_final_review = event
+        self.pending_final_review = deepcopy(event)
+        # Preserve answer buffers until the archive has captured them.
+        if self.answer_boundary is not None:
+            self.answer_boundary.active = False
+            self.answer_boundary.cancel_answer_idle_timer()
+        if self.stt_service is not None:
+            self.stt_service.accepting_audio = False
+        await self.persist_local_snapshot()
         self._cancel(self.followup_poll_task)
         self.followup_poll_task = None
         self.final_review_task = asyncio.create_task(
@@ -290,16 +330,61 @@ class InterviewServiceC(FrameProcessor):
             review = event["review"]
             if self.final_review_service is None:
                 raise RuntimeError("FINAL_REVIEW_SERVICE_NOT_CONFIGURED")
-            await self.final_review_service.finalize(
+            self.final_review_result = await self.final_review_service.generate(
                 self.exam_id,
-                self.exam_user_id,
                 review,
             )
-            self.final_review_ready = True
-        except Exception:
-            logger.error("C-mode final review background generation or persistence failed")
+        except Exception as exc:
+            logger.exception("Exam final review generation failed")
+            self.request_cancel("FINAL_REVIEW_FAILED", str(exc))
+            return
+        if self.closing:
+            return
+        await self.persist_local_snapshot()
+        try:
+            await self.persist_final_review()
+        except Exception as exc:
+            self.request_cancel("QUESTION_OUTPUT_FAILED", str(exc))
+            return
+        self.pending_final_review = None
+        terminal = self.deferred_terminal or {
+            "type": "finished" if review.get("status") == "finished" else "closed",
+            "exam_id": self.exam_id, "exam_completed": review.get("status") == "finished",
+        }
+        try:
+            await self.handle_exam_event(terminal)
+        except Exception as exc:
+            self.request_cancel("QUESTION_OUTPUT_FAILED", str(exc))
+
+    async def persist_final_review(self):
+        """Persistence errors remain retryable and never cancel an exam."""
+        try:
+            await self.final_review_service.persist(self.exam_id, self.exam_user_id)
+        except Exception as exc:
+            self.archive.record("save_error", {"target": "final_review", "error": str(exc)})
+            await self.persist_local_snapshot()
+            task = asyncio.create_task(self.retry_final_review_save())
+            self.persistence_tasks.add(task)
+            task.add_done_callback(self.persistence_tasks.discard)
+            return
+        self.final_review_ready = True
+        await self.push_exam_event({"type": "final_review_ready", "exam_id": self.exam_id})
+
+    async def retry_final_review_save(self):
+        for delay in (1, 3):
+            await asyncio.sleep(delay)
+            try:
+                await self.final_review_service.persist(self.exam_id, self.exam_user_id)
+                self.final_review_ready = True
+                return
+            except Exception as exc:
+                self.archive.record("save_error", {"target": "final_review", "error": str(exc)})
+        await self.persist_local_snapshot()
 
     def final_review_task_done(self, task):
+        if not task.cancelled() and task.exception() is not None:
+            self.request_cancel("QUESTION_OUTPUT_FAILED" if self.final_review_result is not None
+                                else "FINAL_REVIEW_FAILED", str(task.exception()))
         if self.final_review_task is task:
             self.final_review_task = None
 
@@ -315,8 +400,155 @@ class InterviewServiceC(FrameProcessor):
                 await self.exam_graph.handle_message({"type": "poll_generated_question"})
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            logger.exception("Exam generated-question polling failed")
+            self.request_cancel("FOLLOWUP_GENERATION_FAILED", str(exc))
+
+    def on_flow_failure(self, event):
+        self.archive.record("failure", event)
+        reason = ("FOLLOWUP_GENERATION_FAILED" if event.get("type") == "followup_generation_error"
+                  else "QUESTION_EVALUATION_FAILED")
+        self.request_cancel(reason, str(event.get("error") or reason))
+
+    def request_cancel(self, reason, detail=""):
+        if self.closing:
+            return
+        self.closing = True
+        self.cancel_reason = reason
+        self.cancel_detail = detail
+        if self.close_callback is not None:
+            self.close_callback(reason, detail)
+        else:
+            logger.error("Exam close callback is not bound: {}", self.exam_id)
+
+    def local_snapshot(self):
+        if self._cancel_snapshot is not None:
+            return deepcopy(self._cancel_snapshot)
+        session = self.exam_graph
+        if session is None and self.archive.last_snapshot is not None:
+            snapshot = deepcopy(self.archive.last_snapshot)
+            snapshot.update({"final_review": deepcopy(self.final_review_result),
+                             "status": "closed" if self.closing else
+                                       "finished" if self.terminal_sent else snapshot.get("status")})
+            return snapshot
+        flow = session.flow if session is not None else None
+        manager = getattr(flow, "qa_manager", None)
+        answers = getattr(manager, "_answers_by_id", {})
+        boundary = self.answer_boundary
+        stt = getattr(self.stt_service, "streaming_stt", None)
+        transcriptions = []
+        for task in getattr(stt, "pending_transcriptions", []):
+            if task.done() and not task.cancelled():
+                transcriptions.append({"error": str(task.exception())} if task.exception() is not None
+                                      else {"result": task.result()})
+        return {
+            "status": "closed" if self.closing else "finalizing" if self.pending_final_review else
+                      "finished" if self.terminal_sent else "running",
+            "reason": self.cancel_reason, "detail": self.cancel_detail,
+            "user_id": self.exam_user_id, "current_question_id": self.current_question_id,
+            "flow": deepcopy(flow.state) if flow is not None else None,
+            "questions": deepcopy(getattr(manager, "_questions_by_id", {})),
+            "answers": {key: answer.snapshot() for key, answer in answers.items()},
+            "judgement_history": deepcopy(getattr(flow, "judgement_history", [])),
+            "record": deepcopy(getattr(flow, "exam_record", {})) if isinstance(
+                getattr(flow, "exam_record", None), dict) else
+                flow.exam_record.snapshot() if flow is not None else None,
+            "answer_buffer": {key: deepcopy(getattr(boundary, key, None)) for key in (
+                "current_question_id", "answer_buffer", "answer_full_text", "answer_finished",
+                "has_answer_text", "answer_sources", "question_started_at", "answer_started_at")},
+            "transcripts": deepcopy(getattr(self.stt_service, "history", [])),
+            "pending_transcription_results": transcriptions,
+            "pending_final_review": deepcopy(self.pending_final_review),
+            "final_review": deepcopy(self.final_review_result),
+            "final_review_response": deepcopy(getattr(self.final_review_service, "last_response", None)),
+        }
+
+    async def persist_local_snapshot(self):
+        try:
+            snapshot = self.local_snapshot()
+            return await asyncio.to_thread(self.archive.save, snapshot)
         except Exception:
-            logger.error("C-mode generated-question polling failed")
+            logger.exception("Exam snapshot could not be saved; exam control is unchanged")
+            return False
+
+    async def prepare_cancel(self, reason, detail=""):
+        self.closing = True
+        self.cancel_reason = reason
+        self.cancel_detail = detail
+        if self.stt_service is not None:
+            self.stt_service.accepting_audio = False
+        if self.answer_boundary is not None:
+            self.answer_boundary.active = False
+            self.answer_boundary.cancel_answer_idle_timer()
+        # Stop mutations while retaining the flow and its unsent answer buffers.
+        if self.exam_graph is not None:
+            await self.exam_graph.aclose()
+            flow = self.exam_graph.flow
+            flow.exam_state.status = "closed"
+            if isinstance(flow.exam_record, dict):
+                flow.exam_record.update({"status": "closed", "close_reason": reason})
+                flow._save_exam_record()
+            else:
+                flow.exam_record.status = "closed"
+                flow.exam_record.save()
+        await self.stop_background_tasks()
+        if self.tts_processor is not None:
+            await self.tts_processor.freeze_for_cancel()
+        self.archive.record("cancelled", {"reason": reason, "detail": detail})
+        snapshot_complete = True
+        try:
+            self._cancel_snapshot = self.local_snapshot()
+        except Exception as exc:
+            snapshot_complete = False
+            self.archive.record("save_error", {"target": "snapshot", "error": str(exc)})
+            self._cancel_snapshot = {
+                "status": "closed", "reason": reason, "detail": detail, "snapshot_error": str(exc),
+                "previous_state": deepcopy(self.archive.last_snapshot),
+                "answer_buffer": getattr(self.answer_boundary, "answer_buffer", ""),
+                "answer_full_text": getattr(self.answer_boundary, "answer_full_text", ""),
+            }
+        saved = await self.persist_local_snapshot()
+        saved = saved and snapshot_complete
+        self.cancel_event_id = self.archive.attempt_id
+        messages = {
+            "FOLLOWUP_GENERATION_FAILED": "追问生成失败，考试已取消。",
+            "QUESTION_OUTPUT_FAILED": "题目输出异常，考试已取消。",
+            "QUESTION_EVALUATION_FAILED": "单题评价失败，考试已取消。",
+            "FINAL_REVIEW_FAILED": "总评生成失败，考试已取消。",
+            "USER_CANCELLED": "考试已取消。",
+        }
+        event = {"type": "cancelled", "exam_id": self.exam_id, "event_id": self.cancel_event_id,
+                 "reason": reason, "message": messages.get(reason, "考试已取消。"),
+                 "exam_completed": False, "record_saved": saved}
+        self.archive.record("output", event)
+        try:
+            await asyncio.wait_for(self.push_frame(
+                OutputTransportMessageUrgentFrame(message={
+                    "type": "c-exam-event", "mode": self.mode, "data": event,
+                }), FrameDirection.DOWNSTREAM), timeout=self.cancel_ack_timeout)
+            await asyncio.wait_for(self.cancel_ack.wait(), timeout=self.cancel_ack_timeout)
+        except Exception:
+            logger.warning("Exam cancellation delivery was not acknowledged: {}", self.exam_id)
+
+    async def stop_background_tasks(self):
+        flow = self.exam_graph.flow if self.exam_graph is not None else None
+        tasks = [self.followup_poll_task, self.exam_output_task, self.final_review_task,
+                 *getattr(flow, "pending_question_tasks", {}).values()]
+        if self.stt_service is not None:
+            tasks.extend(self.stt_service.streaming_stt.pending_transcriptions)
+        pending = [task for task in tasks if task is not None and task is not asyncio.current_task()]
+        for task in pending:
+            self._cancel(task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def cleanup_after_cancel(self):
+        async with self._cleanup_lock:
+            await self.stop_background_tasks()
+            if self.exam_graph is not None:
+                await self.exam_graph.aclose()
+            if self.answer_boundary is not None:
+                await self.answer_boundary.stop()
 
     async def push_exam_event(self, event: Mapping[str, Any]) -> None:
         if self.mode == "C":
@@ -616,6 +848,7 @@ class InterviewServiceC(FrameProcessor):
         }.get(suffix, suffix or "text")
 
     async def close_exam_graph(self) -> None:
+        await self.persist_local_snapshot()
         await self.send_answer_control("stop")
         self._cancel(self.followup_poll_task)
         self.followup_poll_task = None

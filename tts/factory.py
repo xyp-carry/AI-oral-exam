@@ -49,7 +49,11 @@ def create_tts_backend(
         return backend_class(**options)
     if provider == "local":
         if local_synthesizer is None:
-            raise ValueError("local_synthesizer is required for local TTS")
+            from .kokoro import MODEL_KEY, KokoroSynthesizer
+
+            if (settings.get("resource_id") or settings.get("model") or MODEL_KEY) != MODEL_KEY:
+                raise ValueError("Unsupported local TTS model")
+            return LocalTTSBackend(KokoroSynthesizer(settings), sample_rate=24000, encoding="pcm_s16le")
         return LocalTTSBackend(
             local_synthesizer,
             sample_rate=int(settings["sample_rate"]),
@@ -60,12 +64,14 @@ def create_tts_backend(
 
 def create_tts_backend_from_binding(binding: Mapping[str, Any] | None) -> TTSBackend:
     """Load a TTS backend from an exam item's bound user model."""
+    if binding is None:
+        return create_tts_backend({"provider": "local", "device": os.getenv("TTS_DEVICE") or "auto"})
     if not isinstance(binding, Mapping):
         raise ValueError("TTS_MODEL_REQUIRED")
     model = binding.get("model")
     if not isinstance(model, Mapping) or model.get("model_type") != "tts":
         raise ValueError("TTS_MODEL_TYPE_INVALID")
-    if not str(model.get("model_api_key") or "").strip():
+    if model.get("provider") != "local" and not str(model.get("model_api_key") or "").strip():
         raise ValueError("TTS_MODEL_API_KEY_REQUIRED")
 
     params = model.get("params") or {}
@@ -76,7 +82,7 @@ def create_tts_backend_from_binding(binding: Mapping[str, Any] | None) -> TTSBac
     settings.update(overrides)
     settings.update({
         "provider": model.get("provider"),
-        "api_key": model["model_api_key"],
+        "api_key": model.get("model_api_key"),
         "resource_id": model.get("provider_model_key"),
         "url": model.get("base_url"),
     })

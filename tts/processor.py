@@ -40,6 +40,7 @@ class TTSFrameProcessor(FrameProcessor):
         self._closed = False
         self.recordings_dir = Path(recordings_dir) if recordings_dir is not None else None
         self._recording_index = 0
+        self.archive = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -64,6 +65,9 @@ class TTSFrameProcessor(FrameProcessor):
                 async for payload in self.backend.synthesize(request):
                     chunks = await asyncio.to_thread(self.normalizer.normalize, payload)
                     for chunk in chunks:
+                        if self.archive is not None:
+                            await asyncio.to_thread(self.archive.record_audio, chunk.audio,
+                                                    chunk.sample_rate, chunk.channels, "tts")
                         await self.push_frame(
                             OutputAudioRawFrame(
                                 chunk.audio,
@@ -124,3 +128,7 @@ class TTSFrameProcessor(FrameProcessor):
         await self._stop_worker()
         await self.backend.close()
         await super().cleanup()
+
+    async def freeze_for_cancel(self) -> None:
+        self._closed = True
+        await self._stop_worker()

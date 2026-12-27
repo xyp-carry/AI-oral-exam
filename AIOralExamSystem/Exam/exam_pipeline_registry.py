@@ -8,6 +8,7 @@ class ExamPipelineRegistry:
     def __init__(self) -> None:
         self._lock = Lock()
         self._entries: dict[str, tuple[str, str, Any | None]] = {}
+        self._close_handlers: dict[str, Any] = {}
 
     def register(self, pipeline_id: str, exam_id: str, user_id: str) -> None:
         with self._lock:
@@ -24,6 +25,18 @@ class ExamPipelineRegistry:
         with self._lock:
             return pipeline_id in self._entries
 
+    def bind_close_handler(self, pipeline_id: str, handler: Any) -> None:
+        with self._lock:
+            self._close_handlers[pipeline_id] = handler
+
+    async def close_for_user(self, user_id: str) -> None:
+        with self._lock:
+            handlers = [self._close_handlers[pipeline_id]
+                        for pipeline_id, (_, entry_user_id, _) in self._entries.items()
+                        if entry_user_id == user_id and pipeline_id in self._close_handlers]
+        for handler in handlers:
+            await handler()
+
     def is_exam_active(self, exam_id: str) -> bool:
         with self._lock:
             return any(entry_exam_id == exam_id for entry_exam_id, _, _ in self._entries.values())
@@ -31,6 +44,7 @@ class ExamPipelineRegistry:
     def unregister(self, pipeline_id: str) -> None:
         with self._lock:
             self._entries.pop(pipeline_id, None)
+            self._close_handlers.pop(pipeline_id, None)
 
     def tasks_for_user(self, user_id: str) -> list[Any]:
         with self._lock:

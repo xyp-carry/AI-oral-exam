@@ -178,14 +178,12 @@ class ExamBFlow:
 
         evaluation = await self._evaluate(question, self.answer_snapshot)
         if evaluation.get("status") != "done":
-            self.answer_finished = False
-            self.exam_state.answer_finished = False
             self.question_evaluation_errors.append({"question_id": question_id, **evaluation})
             self.qa_manager.update_evaluation(question_id, evaluation)
             return messages + [{
                 "type": "question_evaluation_error", "question_id": question_id,
                 "error": evaluation.get("error") or "QUESTION_EVALUATION_FAILED",
-                "retryable": True,
+                "retryable": False,
             }]
         self.question_evaluations[question_id] = deepcopy(evaluation)
         self.qa_manager.update_evaluation(question_id, evaluation)
@@ -213,6 +211,10 @@ class ExamBFlow:
             result = await asyncio.wait_for(self.question_evaluation_runner.run(question, answer), timeout=30)
         except asyncio.TimeoutError:
             return {"status": "error", "error": "QUESTION_EVALUATION_TIMEOUT"}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc) or "QUESTION_EVALUATION_FAILED"}
+        if not isinstance(result, Mapping):
+            return {"status": "error", "error": "QUESTION_EVALUATION_INVALID"}
         correctness = str((result.get("result") or {}).get("correctness") or "").lower()
         if result.get("status") == "done" and correctness not in {
             "correct", "partially_correct", "incorrect", "missing", "unclear",

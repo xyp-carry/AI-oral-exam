@@ -25,8 +25,10 @@ class ExamMessageSession:
         exam_id: Optional[str] = None,
         input_queue: Optional[asyncio.Queue] = None,
         output_queue: Optional[asyncio.Queue] = None,
+        observer=None,
     ):
         self.flow = flow
+        self.observer = observer
         self.exam_id = str(exam_id or "")
         self.closed = False
         self.processed_events = 0
@@ -55,6 +57,8 @@ class ExamMessageSession:
         self,
         event: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
+        if self.observer is not None:
+            self.observer("input", event)
         if self.kernel.started:
             return [await self.kernel.submit(event)]
         return await self._handle_event(dict(event or {}))
@@ -83,6 +87,9 @@ class ExamMessageSession:
 
         outcomes = await self.flow.run(event)
         messages = [dict(item) for item in outcomes or []]
+        if self.observer is not None:
+            for message in messages:
+                self.observer("flow_output", message)
         self.processed_events += 1
         if any(
             self._event_type(message) in {"finished", "closed"}

@@ -8,7 +8,7 @@
 
 *   支持语音输入与识别（ASR）
 *   支持大模型文本生成回复
-*   支持语音合成与播报（TTS）
+*   支持语音合成与播报（TTS）。未绑定 TTS 时默认使用[本地 Kokoro（GPU / CPU）](tts/README.md)，已绑定的 API 优先。
 
 ### 2️⃣ 数据整理模块
 > **核心目标**：实现基于自定义材料的个性化测试与客观打分。
@@ -120,7 +120,63 @@ C 模式不再向前端发送 `answer_received`。每次回答片段分析成功
 前端监听 `userSpeakByAI`，按接收顺序追加 `text`；它是本次片段的文字，不是累计回答。
 分析失败或修正文字为空时不发送该消息。STT 日志开关不影响回传，B 模式保持原有行为。
 
-### 验收步骤
+### 考试异常取消与本地记录
+
+B/C 模式的追问生成失败、题目输出异常、单题评价失败和总评生成失败，
+统一执行与 `/close` 共用的取消处理：停止接收回答、保存本地记录、通知前端，
+然后执行 `task.cancel()` 和 `task.cleanup()`。追问生成最多等待 60 秒。
+`/close` 保持关闭当前用户在本进程内全部运行考试的行为，业务异常只取消当前考试。
+正常淘汰候选追问时取消生成任务，不视为生成失败。
+
+取消通知通过 WebRTC 的紧急消息发送，沿用现有包装：
+
+```json
+{
+  "type": "c-exam-event",
+  "mode": "C",
+  "data": {
+    "type": "cancelled",
+    "exam_id": "考试ID",
+    "event_id": "本次考试场次标识",
+    "reason": "QUESTION_EVALUATION_FAILED",
+    "message": "单题评价失败，考试已取消。",
+    "exam_completed": false,
+    "record_saved": true
+  }
+}
+```
+
+`reason` 包括 `FOLLOWUP_GENERATION_FAILED`、`QUESTION_OUTPUT_FAILED`、
+`QUESTION_EVALUATION_FAILED`、`FINAL_REVIEW_FAILED` 和手动关闭的 `USER_CANCELLED`。
+前端收到后应停止录音、禁用答题与提交、停止等待新题，展示取消原因，
+并回传以下消息确认收到；重复的 `event_id` 应只处理一次：
+
+```json
+{"type":"cancelled_ack","data":{"exam_id":"考试ID","event_id":"原样回传收到的event_id"}}
+```
+
+后端最多等待 ACK 1 秒，未收到确认或连接已断开时仍继续关闭。
+正常完成会等待总评生成结果，成功后发送正常结束事件；生成失败发送取消事件。
+总评生成与保存分别处理，数据库保存失败不发送取消事件，保留本地总评并后台重试。
+
+本地记录目录为 `exam_records/{b_mode|c_mode}/{exam_id}/{attempt_id}/`：
+
+- `events.jsonl`：按顺序记录回答输入、模型结果、流程事件和异常。
+- `snapshot.json`：题目、原始与修正回答、未提交缓冲、评价、分数变化、生成任务、总评及关闭原因。
+- `audio/*.pcm`：已接收的考生音频及生成的播报音频，格式为 16 位小端 PCM；
+  采样率、声道数和按接收顺序排列的文件区间记录在快照的 `audio_files` 中。
+
+保存失败不触发考试取消。主目录写入失败会尝试系统临时目录下的 `oral_exam_records/`；
+两处均不可写时保留内存数据供重试，取消通知的 `record_saved` 为 `false`。
+清理不会用已清空的回答缓冲覆盖取消前的快照。
+
+单元测试（外部模型、数据库和 Pipecat 边界使用模拟对象）：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+### HTTP 与语音联调验收
 
 1. 启动后端，确认日志显示 `http://...:7860`，不再读取证书。
 2. 打开 `http://127.0.0.1:7860/openapi.json`，确认返回 JSON。

@@ -356,7 +356,11 @@ class LocalStreamingSTTService:
         self.saved_audio_count += 1
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         path = self.audio_save_dir / f'{timestamp}_{self.saved_audio_count:04d}_{reason}.wav'
-        store_audio(bytes(self.recording_audio), path, sample_rate, channels)
+        try:
+            store_audio(bytes(self.recording_audio), path, sample_rate, channels)
+        except Exception:
+            logger.exception("STT recording could not be saved; continuing transcription")
+            return None
         self.clear_recording_audio()
         return path
 

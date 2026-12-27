@@ -6,7 +6,6 @@ from typing import Dict, List, Optional
 
 from sqlalchemy import delete, select
 
-from AIOralExamSystem.Exam.Examdata.models import ExamJudgeConfigAgent
 from .config import MODEL_STATUS_ACTIVE, MODEL_TABLE_NAME
 from .model_token_limits import get_model_token_limits
 from .models import UserModelLibrary
@@ -104,9 +103,12 @@ def _create_user_model_sync(
     ensure_database()
     owner_user_id = _normalize_required_text(owner_user_id, "OWNER_USER_ID_REQUIRED")
     model_name = _normalize_required_text(model_name, "MODEL_NAME_REQUIRED")
-    model_api_key = _normalize_required_text(model_api_key, "MODEL_API_KEY_REQUIRED")
     model_type = _normalize_model_type(model_type)
     provider = _normalize_optional_text(provider)
+    if model_type == "tts" and provider == "local":
+        model_api_key = ""
+    else:
+        model_api_key = _normalize_required_text(model_api_key, "MODEL_API_KEY_REQUIRED")
     base_url = _normalize_optional_text(base_url)
     display_name = _normalize_optional_text(display_name)
     provider_model_key = _normalize_optional_text(provider_model_key)
@@ -189,6 +191,8 @@ def _get_user_model_sync(
 
 
 def _delete_user_model_sync(model_id: str, owner_user_id: str) -> bool:
+    from AIOralExamSystem.Exam.Examdata.models import ExamJudgeConfigAgent
+
     get_engine, ensure_database = _load_database_helpers()
     ensure_database()
     model_id = _normalize_required_text(model_id, "MODEL_ID_REQUIRED")

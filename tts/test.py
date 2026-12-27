@@ -1,83 +1,47 @@
-import requests
-import json
-import base64
+"""Run python -m tts.test from the project root to check the exam audio path."""
+
+import argparse
+import asyncio
 import os
+import time
+import uuid
+from pathlib import Path
 
-url = "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
+from .factory import create_tts_backend
+from .normalize import AudioNormalizer
+from .processor import TTSFrameProcessor
+from .types import TTSRequest
 
-def tts_http_stream():
-    headers = {
-        "X-Api-Key": "0c0a5457-b9c5-4e60-add7-5ad397260b9d", # API key可以从控制台获取
-        "X-Api-Resource-Id": "seed-tts-2.0", 
-        "Content-Type": "application/json",
-        "Connection": "keep-alive",
-        "X-Control-Require-Usage-Tokens-Return": "*" 
-    }
 
-    additions = {
-        "disable_markdown_filter": False,
-        "disable_emoji_filter": False,
-        "enable_latex_tn": True,
-        "context_texts": [
-            "请说慢一些"
-        ]
-    }
-
-    additions_json = json.dumps(additions)
-
-    payload = {
-        "req_params": {
-            "text": "你好，语音测试2",
-            "speaker": "zh_female_vv_uranus_bigtts",
-            "additions": additions_json,
-            "audio_params": {
-                "format": "mp3",
-                "sample_rate": 24000,
-                "enable_subtitle": True
-            }
-        }
-    }
-    session = requests.Session()
-    response = None
+async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--provider", choices=["local", "volcengine", "minimax"], default="local")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default=os.getenv("TTS_DEVICE") or "auto")
+    parser.add_argument("--speaker")
+    parser.add_argument("--text", default="你好，请介绍一下你的项目。")
+    parser.add_argument("--output", type=Path, default=Path(f"tts_{uuid.uuid4().hex}.wav"))
+    args = parser.parse_args()
+    if args.output.exists():
+        parser.error("Choose an unused output path")
+    settings = {"provider": args.provider, "device": args.device}
+    if args.speaker:
+        settings["voice_id"] = args.speaker
+    backend = create_tts_backend(settings)
+    normalizer = AudioNormalizer(sample_rate=32000)
+    pcm = bytearray()
+    start = time.monotonic()
     try:
-        response = session.post(url, headers=headers, json=payload, stream=True)
-
-        # used to save audio data
-        audio_data = bytearray()
-        total_audio_size = 0
-        for chunk in response.iter_lines(decode_unicode=True):
-            if not chunk:
-                continue
-            data = json.loads(chunk)
-            print(f"json data:{data}")
-            if data.get("code", 0) == 0 and "data" in data and data["data"]:
-                chunk_audio = base64.b64decode(data["data"])
-                audio_size = len(chunk_audio)
-                total_audio_size += audio_size
-                audio_data.extend(chunk_audio)
-            if data.get("code", 0) == 20000000:
-                break
-            if data.get("code", 0) > 0:
-                print(f"error response:{data}")
-                break
-
-        # save audio data to local file
-        if audio_data:
-            if not os.path.exists("tts"):
-                os.makedirs("tts")
-            output_file = os.path.join("tts/", f"tts_test.mp3")
-            with open(output_file, "wb") as f:
-                f.write(audio_data)
-            print(f"file size: {len(audio_data) / 1024:.2f} KB")
-            # ensure that the generated audio file has the correct access permissions
-            os.chmod(output_file, 0o644)
-
-    except Exception as e:
-        print(f"request error: {e}")
+        async for payload in backend.synthesize(TTSRequest(args.text)):
+            for chunk in normalizer.normalize(payload):
+                pcm.extend(chunk.audio)
     finally:
-        if response:
-            response.close()
-        session.close()
+        await backend.close()
+    if not pcm:
+        raise RuntimeError("TTS returned no audio")
+    elapsed = time.monotonic() - start
+    TTSFrameProcessor._write_recording(args.output, bytes(pcm), 32000)
+    print(f"{args.output} | {len(pcm) / 64000:.2f}s of 32 kHz mono PCM16 in {elapsed:.3f}s")
+
 
 if __name__ == "__main__":
-    tts_http_stream()
+    asyncio.run(main())

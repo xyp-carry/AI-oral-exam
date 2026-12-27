@@ -1,11 +1,11 @@
 """Shared JSON record storage for oral exam modes."""
 
-import json
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
 from AIOralExamSystem.Graph.agent_response import question_value
+from AIOralExamSystem.Exam.exam_runtime import safe_write_json
 
 
 class CExamRecordStore:
@@ -55,7 +55,10 @@ class CExamRecordStore:
         self.save()
 
     def update_answer(self, question_id: str, answer: Mapping[str, Any]) -> None:
-        return
+        record = self._find_record(question_id)
+        if record is not None:
+            record["answer"] = deepcopy(dict(answer))
+            self.save()
 
     def append_judgement(self, question_id: str, judgement: Mapping[str, Any]) -> None:
         record = self._find_record(question_id)
@@ -126,11 +129,7 @@ class CExamRecordStore:
         }
 
     def save(self) -> None:
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.snapshot(), ensure_ascii=False, indent=2, default=str)
-        tmp_path = self.output_path.with_suffix(self.output_path.suffix + ".tmp")
-        tmp_path.write_text(payload, encoding="utf-8")
-        tmp_path.replace(self.output_path)
+        safe_write_json(self.output_path, self.snapshot())
 
     def _upsert_generation(
         self,
@@ -176,6 +175,8 @@ class CExamRecordStore:
             "answer_fragments": deepcopy(list(record.get("answer_fragments") or [])),
             "next_question": deepcopy(dict(record.get("next_question") or {})),
         }
+        if "answer" in record:
+            public["answer"] = deepcopy(record["answer"])
         if not public["next_question"]:
             public.pop("next_question")
         return public

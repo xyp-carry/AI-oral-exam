@@ -131,7 +131,10 @@ def _readiness(connection, state: Dict[str, object], owner_user_id: str) -> Dict
     ).fetchall()
     roles = [str(row[0]) for row in agents]
     if state.get("item_type") in {"A", "B", "C"} and "tts" not in roles:
-        missing.append("TTS_MODEL_REQUIRED")
+        from tts.kokoro import local_tts_available
+
+        if not local_tts_available():
+            missing.append("TTS_MODEL_REQUIRED")
     required_roles = [
         ("scorer", "JUDGE_MODEL_REQUIRED"),
         ("main_judger", "MAIN_JUDGER_MODEL_REQUIRED"),

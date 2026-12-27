@@ -1,5 +1,7 @@
 node_modules
 .env
+/.firecracker-bionic/
+/models/tts/
 
 # Python bytecode caches
 __pycache__/

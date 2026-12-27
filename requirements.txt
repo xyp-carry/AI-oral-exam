@@ -17,6 +17,7 @@ langchain-openai==1.2.1
 langgraph
 librosa==0.11.0
 loguru==0.7.3
+loky==3.7.0
 numpy==2.4.4
 onnx==1.21.0
 onnxruntime==1.23.2
@@ -31,6 +32,7 @@ python-multipart
 PyYAML==6.0.3
 requests==2.34.0
 scipy
+sherpa-onnx==2.0.4
 SQLAlchemy>=2.0.36
 torch==2.8.0+cu129
 uvicorn==0.46.0

@@ -26,6 +26,27 @@ LOCAL_MODEL_PARAM_KEYS = {"max_context_tokens", "max_input_tokens"}
 
 
 MODEL_PROVIDER_TEMPLATES: dict[str, dict[str, Any]] = {
+    "local": {
+        "label": "本地语音合成",
+        "model_type": "tts",
+        "base_url": None,
+        "requires_api_key": False,
+        "models": {
+            "kokoro-v1.1-zh": {
+                "label": "Kokoro v1.1 · 中英文",
+                "model_name": "kokoro-v1.1-zh",
+                "params_schema": {
+                    "device": {"type": "string", "default": "auto", "enum": ["auto", "cpu", "cuda"]},
+                    "speaker": {
+                        "type": "string", "default": "58",
+                        "description": "音色编号，0–2 英文，3–57 中文女声，58–102 中文男声",
+                    },
+                    "speech_rate": {"type": "integer", "default": 0, "min": -50, "max": 100},
+                    "sample_rate": {"type": "integer", "default": 24000, "enum": [24000]},
+                },
+            },
+        },
+    },
     "volcengine": {
         "label": "火山引擎",
         "model_type": "tts",
@@ -215,7 +236,7 @@ MODEL_PROVIDER_TEMPLATES: dict[str, dict[str, Any]] = {
 class ModelCreateRequest(BaseModel):
     provider: str
     provider_model_key: str
-    model_api_key: str
+    model_api_key: str = ""
     model_type: Literal["chat", "embedding", "file", "tts"] = "chat"
     display_name: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
@@ -224,7 +245,7 @@ class ModelCreateRequest(BaseModel):
 class ModelTestRequest(BaseModel):
     provider: str
     provider_model_key: str
-    model_api_key: str
+    model_api_key: str = ""
     model_type: Literal["chat", "embedding", "file", "tts"] = "chat"
     params: dict[str, Any] = Field(default_factory=dict)
 
@@ -396,11 +417,13 @@ def build_model_config(req: ModelCreateRequest | ModelTestRequest) -> dict[str, 
         req.provider_model_key,
     )
     raw_params = dict(req.params)
-    if provider == "volcengine" and "voice_id" in raw_params:
+    if provider in {"volcengine", "local"} and "voice_id" in raw_params:
         if "speaker" in raw_params:
             raise_param_error("speaker", "speaker and voice_id cannot both be set")
         raw_params["speaker"] = raw_params.pop("voice_id")
     params = validate_model_params(raw_params, model_template)
+    if provider == "local" and params["speaker"] not in {str(i) for i in range(103)}:
+        raise_param_error("speaker", "Kokoro speaker must be a string from 0 to 102")
     if provider == "volcengine":
         params["speaker"] = params["speaker"].strip()
         if not params["speaker"]:
@@ -430,7 +453,7 @@ def build_model_config(req: ModelCreateRequest | ModelTestRequest) -> dict[str, 
         "base_url": provider_template["base_url"],
         "model_name": model_template["model_name"],
         "model_label": model_template["label"],
-        "model_api_key": normalize_required_text(
+        "model_api_key": "" if provider == "local" else normalize_required_text(
             req.model_api_key,
             "MODEL_API_KEY_REQUIRED",
             "model_api_key cannot be empty",
@@ -610,9 +633,14 @@ async def _test_tts_model(config: dict[str, Any], started_at: float) -> dict[str
         "resource_id": config["provider_model_key"],
         "url": config["base_url"],
     })
-    backend = create_tts_backend(settings)
-
     async def receive_audio() -> tuple[int, int, float]:
+        backend = await asyncio.to_thread(create_tts_backend, settings)
+        try:
+            return await collect_audio(backend)
+        finally:
+            await backend.close()
+
+    async def collect_audio(backend) -> tuple[int, int, float]:
         chunks = 0
         audio_bytes = 0
         first_chunk_ms = 0.0
@@ -670,9 +698,6 @@ async def _test_tts_model(config: dict[str, Any], started_at: float) -> dict[str
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=detail,
         ) from error
-    finally:
-        await backend.close()
-
     return {
         "success": True,
         "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
